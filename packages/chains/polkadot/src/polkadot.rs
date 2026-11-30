@@ -611,6 +611,10 @@ async fn process_asset_hub_events(
 
     let at_ah = ah_api.at_block(ah_block_hash).await?;
 
+    // Fetch the RC Parent block
+    // Note: it is also the relay parent of the AH block tracked, so it is read only once
+    let rc_parent_number = fetch_relay_parent_block_number(&at_ah).await;
+
     // Track paras at every block.
     track_para_block(
         onet,
@@ -619,12 +623,11 @@ async fn process_asset_hub_events(
         ah_block_number,
         ah_block_hash,
         ah_parent_block_hash,
+        rc_parent_number.as_ref().ok().map(|n| *n as u32),
         records,
     )
     .await;
-
-    // Fetch the RC Parent block
-    let rc_parent_number = fetch_relay_parent_block_number(&at_ah).await?;
+    let rc_parent_number = rc_parent_number?;
 
     let events = at_ah.events().fetch().await?;
 
@@ -772,6 +775,7 @@ async fn track_included_para_block(
                 block_number,
                 block_hash,
                 parent_hash,
+                None,
                 records,
             )
             .await;
@@ -803,6 +807,7 @@ fn para_chain_key(runtime: SupportedParasRuntime) -> ChainKey {
 
 /// Track a parachain block and cache the collator records it changed.
 /// Note: a failure here must not stop the processing of the remaining events.
+#[allow(clippy::too_many_arguments)]
 async fn track_para_block(
     onet: &Onet,
     chain: &ChainClient,
@@ -810,6 +815,7 @@ async fn track_para_block(
     block_number: BlockNumber,
     block_hash: H256,
     parent_hash: H256,
+    relay_parent: Option<u32>,
     records: &mut Records,
 ) {
     if let Err(e) = try_track_para_block(
@@ -819,6 +825,7 @@ async fn track_para_block(
         block_number,
         block_hash,
         parent_hash,
+        relay_parent,
         records,
     )
     .await
@@ -831,6 +838,7 @@ async fn track_para_block(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn try_track_para_block(
     onet: &Onet,
     chain: &ChainClient,
@@ -838,6 +846,7 @@ async fn try_track_para_block(
     block_number: BlockNumber,
     block_hash: H256,
     parent_hash: H256,
+    relay_parent: Option<u32>,
     records: &mut Records,
 ) -> Result<(), OnetError> {
     let para_id = runtime.para_id();
@@ -859,6 +868,7 @@ async fn try_track_para_block(
         block_number,
         block_hash,
         parent_hash,
+        relay_parent,
         records,
     )
     .await?;

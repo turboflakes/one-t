@@ -60,6 +60,7 @@ fn describe(collators: &[(AccountId32, CollatorKind)]) -> String {
 
 /// Follow every parachain block from the last processed one up to the given head.
 /// Blocks are processed oldest first.
+#[allow(clippy::too_many_arguments)]
 pub async fn process_para_block(
     chain: &ChainClient,
     ah: &ChainClient,
@@ -67,6 +68,7 @@ pub async fn process_para_block(
     head_number: BlockNumber,
     head_hash: H256,
     head_parent_hash: H256,
+    head_relay_parent: Option<u32>,
     records: &mut Records,
 ) -> Result<(), OnetError> {
     if !is_supported(runtime) {
@@ -98,7 +100,11 @@ pub async fn process_para_block(
     blocks.reverse();
 
     for (number, hash) in blocks {
-        process_block(chain, ah, runtime, number, hash, records).await?;
+        // Note: only the relay parent of the head block is known
+        let relay_parent = (number == head_number)
+            .then_some(head_relay_parent)
+            .flatten();
+        process_block(chain, ah, runtime, number, hash, relay_parent, records).await?;
     }
     Ok(())
 }
@@ -109,6 +115,7 @@ async fn process_block(
     runtime: SupportedParasRuntime,
     number: BlockNumber,
     hash: H256,
+    relay_parent: Option<u32>,
     records: &mut Records,
 ) -> Result<(), OnetError> {
     let para_id = runtime.para_id();
@@ -164,10 +171,15 @@ async fn process_block(
     match slot {
         Some(slot) => {
             // Note: the relay parent is only used to find the slots cut short, so a failure is not fatal
-            let relay_parent = fetch_relay_parent_number(runtime, &at)
-                .await
-                .map_err(|e| warn!("{runtime}: relay parent of block {number} not fetched: {e:?}"))
-                .ok();
+            let relay_parent = match relay_parent {
+                Some(parent) => Some(parent),
+                None => fetch_relay_parent_number(runtime, &at)
+                    .await
+                    .map_err(|e| {
+                        warn!("{runtime}: relay parent of block {number} not fetched: {e:?}")
+                    })
+                    .ok(),
+            };
             records.track_para_block(para_id, number, slot, relay_parent)
         }
         None => warn!("{runtime}: no aura slot found in block {number}"),
