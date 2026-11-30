@@ -1424,7 +1424,7 @@ mod collator_tests {
     #[test]
     fn collator_result_shows_block_numbers_and_missed_slots_on_request() {
         let mut r = CollatorRecord::new("a".to_string(), CollatorKind::Validator);
-        r.add_slot(4, &[1, 2], 2, 20);
+        r.add_slot(4, &[1, 2], 2, 20, false);
         let new = |records, blocks, slots| {
             CollatorsResult::new(
                 "ah".into(),

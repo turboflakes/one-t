@@ -163,7 +163,14 @@ async fn process_block(
         }
     }
     match slot {
-        Some(slot) => records.track_para_block(para_id, number, slot),
+        Some(slot) => {
+            // Note: the relay parent is only used to find the slots cut short, so a failure is not fatal
+            let relay_parent = fetch_relay_parent_number(runtime, &at)
+                .await
+                .map_err(|e| warn!("{runtime}: relay parent of block {number} not fetched: {e:?}"))
+                .ok();
+            records.track_para_block(para_id, number, slot, relay_parent)
+        }
         None => warn!("{runtime}: no aura slot found in block {number}"),
     }
     if let Some(session_index) = new_session {
@@ -353,6 +360,24 @@ async fn fetch_collators(
             (a, kind)
         })
         .collect())
+}
+
+/// Number of the relay chain block a parachain block was built on.
+async fn fetch_relay_parent_number(
+    runtime: SupportedParasRuntime,
+    at: &OnlineClientAtBlock<PolkadotConfig>,
+) -> Result<u32, OnetError> {
+    let number = match runtime {
+        SupportedParasRuntime::AssetHubWestend => {
+            asset_hub::fetch_relay_parent_block_number(at).await?
+        }
+        SupportedParasRuntime::PeopleWestend => people::fetch_relay_parent_block_number(at).await?,
+        SupportedParasRuntime::BulletinWestend => {
+            bulletin::fetch_relay_parent_block_number(at).await?
+        }
+        _ => return Err(unsupported(runtime)),
+    };
+    Ok(number as u32)
 }
 
 /// Aura slot from the pre-runtime digest of the block header.

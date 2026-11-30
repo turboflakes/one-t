@@ -392,9 +392,12 @@ impl Records {
         para_id: ParaId,
         number: BlockNumber,
         slot: collators::SlotIndex,
+        relay_parent: Option<u32>,
     ) {
         let epoch = self.current_epoch;
-        let closed_slots = self.para_slots_mut(para_id).on_block(number, slot);
+        let closed_slots = self
+            .para_slots_mut(para_id)
+            .on_block(number, slot, relay_parent);
         self.seed_collators(para_id);
         // Note: the session is set before the block of a new session is tracked
         if let Some(session) = self.para_slots(para_id).and_then(|t| t.session()) {
@@ -429,6 +432,7 @@ impl Records {
                     &closed.blocks,
                     closed.expected_blocks,
                     closed.points_per_block,
+                    closed.is_short,
                 );
                 record.set_cix(closed.owner_index);
             }
@@ -2629,7 +2633,7 @@ mod tests {
         slots.set_collators(vec![(a, CollatorKind::Validator)]);
 
         // slot 1 is partial, slot 2 has 2 blocks, slot 3 closes slot 2
-        records.track_para_block(para_id, 1, 1);
+        records.track_para_block(para_id, 1, 1, None);
         // the collators of the session have a record before any slot is closed
         let address = a.to_string();
         assert_eq!(
@@ -2640,10 +2644,10 @@ mod tests {
         assert_eq!((seeded.owned_slots(), seeded.cix()), (0, Some(0)));
         assert_eq!(records.collator_session_stats(para_id, 7).nc, 1);
         records.clear_dirty_collators(para_id);
-        records.track_para_block(para_id, 2, 2);
-        records.track_para_block(para_id, 3, 2);
+        records.track_para_block(para_id, 2, 2, None);
+        records.track_para_block(para_id, 3, 2, None);
         assert!(records.dirty_collators(para_id).is_empty());
-        records.track_para_block(para_id, 4, 3);
+        records.track_para_block(para_id, 4, 3, None);
 
         assert_eq!(
             records.dirty_collators(para_id),
