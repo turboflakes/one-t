@@ -26,6 +26,7 @@ use crate::{
         attach_collation_live, find_collator, get_collators_result, get_live_slot, get_para_id,
     },
     handlers::sessions::{get_para_current_session, get_para_session_result, get_session_data},
+    handlers::slots::get_closed_slot_of_block,
     handlers::validators::attach_last_authored_block,
     responses::{
         AuthorityKey, AuthorityKeyCache, BlockResult, BlocksResult, CacheMap, CollatorSlotResult,
@@ -73,7 +74,7 @@ pub enum Topic {
     // chain and optionally the only kind of collators to send, with nothing else but the collators
     Collators(ChainKey, Option<CollatorKind>),
     // only the slot the parachain is in, which changes with every block
-    CollatorSlot(ChainKey),
+    Slot(ChainKey),
     // a collator of a parachain by stash
     Collator(ChainKey, SS58),
 }
@@ -102,7 +103,7 @@ impl std::fmt::Display for Topic {
             Self::ParaAuthorities(index, verbosity) => write!(f, "pas:{}:{}", index, verbosity),
             Self::Parachains(index) => write!(f, "parachains:{}", index),
             Self::Collators(chain_key, None) => write!(f, "collators:{}", chain_key),
-            Self::CollatorSlot(chain_key) => write!(f, "collators:{}:slot", chain_key),
+            Self::Slot(chain_key) => write!(f, "slot:{}:current", chain_key),
             Self::Collator(chain_key, account) => write!(f, "collator:{}:{}", chain_key, account),
             Self::Collators(chain_key, Some(kind)) => {
                 write!(f, "collators:{}:{}", chain_key, kind.code())
@@ -257,8 +258,8 @@ impl Channel {
             Topic::Parachains(index) => {
                 Self::handle_parachains(&mut conn, client_id, *index, act).await?
             }
-            Topic::CollatorSlot(chain_key) => {
-                Self::handle_collator_slot(&mut conn, &config, client_id, chain_key, act).await?
+            Topic::Slot(chain_key) => {
+                Self::handle_slot(&mut conn, &config, client_id, chain_key, act).await?
             }
             Topic::Collator(chain_key, account) => {
                 Self::handle_collator(&mut conn, &config, client_id, chain_key, account, act)
@@ -1143,7 +1144,7 @@ impl Channel {
     }
 
     /// Send the slot a parachain is in, when there is a new parachain block in it
-    async fn handle_collator_slot(
+    async fn handle_slot(
         conn: &mut Connection,
         config: &Config,
         client_id: ClientId,
@@ -1167,18 +1168,27 @@ impl Channel {
             .query_async::<Option<BlockNumber>>(conn)
             .await
             .map_err(onet_cache::error::CacheError::RedisCMDError)?;
-        if pushed_block == Some(slot.bix) {
+        let Some(bix) = slot.last_block() else {
+            return Ok(());
+        };
+        if pushed_block == Some(bix) {
             return Ok(());
         }
-        let bix = slot.bix;
         let para_id = get_para_id(conn, chain_key).await?;
+        let closed = match pushed_block {
+            Some(block) if !slot.ab.contains(&block) => {
+                get_closed_slot_of_block(conn, chain_key, session, block).await?
+            }
+            _ => None,
+        };
         let resp = WsResponseMessage {
-            r#type: String::from("collators"),
+            r#type: String::from("slot"),
             result: CollatorSlotResult {
                 chain_key: chain_key.to_string(),
                 para_id,
                 session,
                 slot,
+                closed,
             },
         };
         let serialized = serde_json::to_string(&resp).unwrap();

@@ -220,6 +220,18 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for WsSession {
                                 .do_send(server::Subscribe { id: self.id, topic });
                         }
                     }
+                    Methods::SubscribeSlot => {
+                        for topic in slot_topics(&req.params) {
+                            self.server_addr
+                                .do_send(server::Subscribe { id: self.id, topic });
+                        }
+                    }
+                    Methods::UnsubscribeSlot => {
+                        for topic in slot_topics(&req.params) {
+                            self.server_addr
+                                .do_send(server::Unsubscribe { id: self.id, topic });
+                        }
+                    }
                     Methods::UnsubscribeBlock => {
                         if let Some(topic) = block_topic(&req.params) {
                             self.server_addr
@@ -308,21 +320,30 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for WsSession {
     }
 }
 
-/// Topics of the collators from the params `[chain_key, ..., kind | "slot"]`, where chain_key is `ah`, `pp` or `bu`.
+/// Topics of the collators from the params `[chain_key, ..., kind]`, where chain_key is `ah`, `pp` or `bu`.
 /// Note: the collators and the stats are sent when a slot is closed. The optional kind (`i`, `p`, `v` or `u`)
-/// applies to all chains given and only the collators of that kind are sent. With `slot` only the slot
-/// each chain is in is sent, which changes with every block.
+/// applies to all chains given and only the collators of that kind are sent.
 fn collators_topics(params: &[String]) -> Vec<Topic> {
     let kind = params.iter().find_map(|p| CollatorKind::from_code(p));
-    let slot = params.iter().any(|p| p.eq_ignore_ascii_case("slot"));
     params
         .iter()
         .filter_map(|p| ChainKey::from_str(p).ok())
         .filter(|c| matches!(c, ChainKey::AH | ChainKey::PEOPLE | ChainKey::BULLETIN))
-        .map(|c| match slot {
-            true => Topic::CollatorSlot(c),
-            false => Topic::Collators(c, kind),
-        })
+        .map(|c| Topic::Collators(c, kind))
+        .collect()
+}
+
+/// Topics of the slot each chain is in from the params `[chain_key, ..., "current"]`, where chain_key is `ah`,
+/// `pp` or `bu`. Note: the slot changes with every block, so it is sent with every new block.
+fn slot_topics(params: &[String]) -> Vec<Topic> {
+    if !params.iter().any(|p| p.eq_ignore_ascii_case("current")) {
+        return Vec::new();
+    }
+    params
+        .iter()
+        .filter_map(|p| ChainKey::from_str(p).ok())
+        .filter(|c| matches!(c, ChainKey::AH | ChainKey::PEOPLE | ChainKey::BULLETIN))
+        .map(Topic::Slot)
         .collect()
 }
 
@@ -422,6 +443,23 @@ mod tests {
     }
 
     #[test]
+    fn slot_topics_are_by_chain_and_current() {
+        let topics = |p: &[&str]| -> Vec<String> {
+            slot_topics(&params(p))
+                .iter()
+                .map(|t| t.to_string())
+                .collect()
+        };
+        assert_eq!(topics(&["ah", "current"]), ["slot:ah:current"]);
+        assert_eq!(
+            topics(&["current", "pp", "bu"]),
+            ["slot:pp:current", "slot:bu:current"]
+        );
+        assert!(topics(&["ah"]).is_empty());
+        assert!(topics(&["rc", "current"]).is_empty());
+    }
+
+    #[test]
     fn collators_topics_have_an_optional_kind() {
         let topics = |p: &[&str]| -> Vec<String> {
             collators_topics(&params(p))
@@ -432,17 +470,10 @@ mod tests {
         assert_eq!(topics(&["ah", "pp"]), ["collators:ah", "collators:pp"]);
         // bulletin
         assert_eq!(topics(&["bu"]), ["collators:bu"]);
-        assert_eq!(topics(&["bu", "slot"]), ["collators:bu:slot"]);
         assert_eq!(topics(&["pp", "I"]), ["collators:pp:i"]);
         assert_eq!(
             topics(&["ah", "pp", "V"]),
             ["collators:ah:v", "collators:pp:v"]
-        );
-        // only the slot
-        assert_eq!(topics(&["ah", "slot"]), ["collators:ah:slot"]);
-        assert_eq!(
-            topics(&["ah", "pp", "slot"]),
-            ["collators:ah:slot", "collators:pp:slot"]
         );
         // not collators chains
         assert_eq!(topics(&["rc", "xx", "I"]), Vec::<String>::new());

@@ -24,7 +24,7 @@ use log::warn;
 use serde::{Deserialize, Serialize};
 use subxt::utils::AccountId32;
 
-pub type Slot = u64;
+pub type SlotIndex = u64;
 
 /// Maximum number of consecutive empty slots we are willing to attribute to their
 /// owners. Anything above is considered downtime of the indexer or the chain.
@@ -79,7 +79,7 @@ pub struct CollationIndex {
     // slot the validator is collating right now and the blocks produced so far in it,
     // these are not cached with the draw, they are set by the api from `LiveSlot`
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub slot: Option<Slot>,
+    pub slot: Option<SlotIndex>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pb: Option<u32>,
     // era points earned so far in that slot
@@ -92,19 +92,29 @@ pub struct CollationIndex {
 pub struct LiveSlot {
     // slot index, Note: alias to read the values cached before the rename
     #[serde(rename = "ix", alias = "slot")]
-    pub slot: Slot,
+    pub slot: SlotIndex,
     // position of the slot owner in the collators of the session and its address
     pub cix: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<SS58>,
-    // blocks produced in the slot so far
-    pub pb: u32,
+    // block numbers authored in the slot so far
+    #[serde(default)]
+    pub ab: Vec<BlockNumber>,
     // era points earned in the slot so far
     #[serde(default)]
     pub pt: u32,
-    // last parachain block followed, the one that is in the slot
-    #[serde(default)]
-    pub bix: BlockNumber,
+}
+
+impl LiveSlot {
+    /// Blocks authored in the slot so far
+    pub fn blocks(&self) -> u32 {
+        self.ab.len() as u32
+    }
+
+    /// Last parachain block followed, the one that is in the slot
+    pub fn last_block(&self) -> Option<BlockNumber> {
+        self.ab.last().copied()
+    }
 }
 
 impl CollationIndex {
@@ -122,7 +132,7 @@ impl CollationIndex {
     pub fn set_live(&mut self, live: &LiveSlot) {
         if live.cix == Some(self.cix) {
             self.slot = Some(live.slot);
-            self.pb = Some(live.pb);
+            self.pb = Some(live.blocks());
             self.pt = Some(live.pt);
         }
     }
@@ -162,7 +172,19 @@ pub struct CollatorRecord {
     produced_block_numbers: Vec<BlockNumber>,
     // slots owned where no block was produced at all
     #[serde(rename = "msl")]
-    missed_slots: Vec<Slot>,
+    missed_slots: Vec<SlotIndex>,
+    // slots owned where at least one block was produced, with the blocks produced in each
+    #[serde(default)]
+    slots: Vec<Slot>,
+}
+
+/// A slot owned by a collator in which blocks were produced
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Slot {
+    // slot index
+    pub ix: SlotIndex,
+    // block numbers produced in the slot
+    pub ab: Vec<BlockNumber>,
 }
 
 /// Counters of a collator, serialized to the validators response
@@ -239,6 +261,10 @@ impl CollatorKindCounter {
     }
 }
 
+fn is_zero_slot(slot: &SlotIndex) -> bool {
+    *slot == 0
+}
+
 /// Counters of the collators of a parachain in a session
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CollatorSessionStats {
@@ -253,6 +279,11 @@ pub struct CollatorSessionStats {
     pub sbix: BlockNumber,
     #[serde(default)]
     pub ebix: BlockNumber,
+    // slots of the first and last parachain block tracked in the session, only set for parachain sessions
+    #[serde(default, skip_serializing_if = "is_zero_slot")]
+    pub sslix: SlotIndex,
+    #[serde(default, skip_serializing_if = "is_zero_slot")]
+    pub eslix: SlotIndex,
     // number of collators with slots closed in the session
     pub nc: u32,
     // owned slots
@@ -336,7 +367,7 @@ impl CollatorRecord {
     /// Add a closed slot to the record
     pub fn add_slot(
         &mut self,
-        slot: Slot,
+        slot: SlotIndex,
         blocks: &[BlockNumber],
         expected_blocks: u32,
         points_per_block: u32,
@@ -348,6 +379,11 @@ impl CollatorRecord {
         self.produced_block_numbers.extend_from_slice(blocks);
         if blocks.is_empty() {
             self.missed_slots.push(slot);
+        } else {
+            self.slots.push(Slot {
+                ix: slot,
+                ab: blocks.to_vec(),
+            });
         }
     }
 
@@ -363,12 +399,21 @@ impl CollatorRecord {
         self.produced_blocks
     }
 
+    /// Era points earned by the produced blocks
+    pub fn points(&self) -> u32 {
+        self.points
+    }
+
     pub fn produced_block_numbers(&self) -> &[BlockNumber] {
         &self.produced_block_numbers
     }
 
-    pub fn missed_slots(&self) -> &[Slot] {
+    pub fn missed_slots(&self) -> &[SlotIndex] {
         &self.missed_slots
+    }
+
+    pub fn slots(&self) -> &[Slot] {
+        &self.slots
     }
 
     /// Missed slot ratio: 1 - produced / expected, clamped to [0, 1]
@@ -385,7 +430,7 @@ impl CollatorRecord {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClosedSlot {
     pub session: EpochIndex,
-    pub slot: Slot,
+    pub slot: SlotIndex,
     pub owner: Option<(AccountId32, CollatorKind)>,
     // position of the owner in the collators of the session
     pub owner_index: Option<u32>,
@@ -397,7 +442,7 @@ pub struct ClosedSlot {
 
 #[derive(Debug, Clone)]
 struct OpenSlot {
-    slot: Slot,
+    slot: SlotIndex,
     owner: Option<AccountId32>,
     blocks: Vec<BlockNumber>,
     // first slot observed after (re)start, the slot start is unknown
@@ -489,14 +534,13 @@ impl ParaSlots {
             slot: open.slot,
             cix,
             owner: open.owner.map(|owner| owner.to_string()),
-            pb: open.blocks.len() as u32,
             pt: open.blocks.len() as u32 * self.points_per_block,
-            bix: self.last_block.unwrap_or_default(),
+            ab: open.blocks.clone(),
         })
     }
 
     /// Owner of a slot according to the current set of collators.
-    pub fn slot_owner(&self, slot: Slot) -> Option<&(AccountId32, CollatorKind)> {
+    pub fn slot_owner(&self, slot: SlotIndex) -> Option<&(AccountId32, CollatorKind)> {
         if self.collators.is_empty() {
             return None;
         }
@@ -506,7 +550,7 @@ impl ParaSlots {
 
     /// Process a block authored in `slot`. Blocks must be given in ascending order.
     /// Returns the slots closed by this block.
-    pub fn on_block(&mut self, number: BlockNumber, slot: Slot) -> Vec<ClosedSlot> {
+    pub fn on_block(&mut self, number: BlockNumber, slot: SlotIndex) -> Vec<ClosedSlot> {
         let mut closed_slots = Vec::new();
         if let Some(last) = self.last_block {
             if number <= last {
@@ -555,7 +599,7 @@ impl ParaSlots {
         closed_slots
     }
 
-    fn new_open_slot(&self, slot: Slot, number: BlockNumber, partial: bool) -> OpenSlot {
+    fn new_open_slot(&self, slot: SlotIndex, number: BlockNumber, partial: bool) -> OpenSlot {
         OpenSlot {
             slot,
             owner: self.slot_owner(slot).map(|(a, _)| *a),
@@ -580,7 +624,7 @@ impl ParaSlots {
     // ASSUMPTION: a slot is credited to the parachain session in which it closes.
     fn closed_slot(
         &self,
-        slot: Slot,
+        slot: SlotIndex,
         owner: Option<(AccountId32, CollatorKind)>,
         blocks: Vec<BlockNumber>,
     ) -> Option<ClosedSlot> {
@@ -691,14 +735,14 @@ mod tests {
                 slot: 4,
                 cix: Some(1),
                 owner: Some(acc(1).to_string()),
-                pb: 1,
                 pt: 20,
-                bix: 1
+                ab: vec![1],
             })
         );
         t.on_block(2, 4);
-        assert_eq!(t.live_slot().unwrap().pb, 2);
-        assert_eq!(t.live_slot().unwrap().bix, 2);
+        assert_eq!(t.live_slot().unwrap().blocks(), 2);
+        assert_eq!(t.live_slot().unwrap().ab, vec![1, 2]);
+        assert_eq!(t.live_slot().unwrap().last_block(), Some(2));
         t.on_block(3, 5);
         assert_eq!(
             t.live_slot(),
@@ -706,9 +750,8 @@ mod tests {
                 slot: 5,
                 cix: Some(2),
                 owner: Some(acc(2).to_string()),
-                pb: 1,
                 pt: 20,
-                bix: 3
+                ab: vec![3],
             })
         );
 

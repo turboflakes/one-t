@@ -24,7 +24,7 @@ use onet_pools::{Pool, PoolCounter, PoolNominees, PoolNomineesStats, PoolState, 
 use onet_records::{
     collators::{
         CollationIndex, CollatorKind, CollatorKindCounter, CollatorRecord, CollatorSessionStats,
-        CollatorSummary, LiveSlot, Slot,
+        CollatorSummary, LiveSlot, SlotIndex,
     },
     AuthorityIndex, AuthorityRecord, BlockNumber, DiscoveryRecord, EpochIndex, EraIndex,
     NetworkSessionStats, ParaId, ParaStats, ParachainRecord, ProfilePrediction, SessionStats,
@@ -533,6 +533,11 @@ pub struct ParaSessionResult {
     pub esix: Option<u32>,
     pub sbix: BlockNumber,
     pub ebix: BlockNumber,
+    // slots of the first and last block tracked, not set if unknown
+    #[serde(skip_serializing_if = "default")]
+    pub sslix: SlotIndex,
+    #[serde(skip_serializing_if = "default")]
+    pub eslix: SlotIndex,
     #[serde(skip_serializing_if = "default")]
     pub is_current: bool,
     // counters of the collators, only if requested
@@ -556,6 +561,8 @@ impl ParaSessionResult {
             esix: stats.esix,
             sbix: stats.sbix,
             ebix: stats.ebix,
+            sslix: stats.sslix,
+            eslix: stats.eslix,
             is_current,
             stats: with_stats.then_some(ParaSessionStats {
                 nc: stats.nc,
@@ -1010,7 +1017,7 @@ pub struct CollatorResult {
     pub ab: Option<Vec<BlockNumber>>,
     // missed slot numbers, only if requested (empty if none was missed)
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub msl: Option<Vec<Slot>>,
+    pub msl: Option<Vec<SlotIndex>>,
 }
 
 /// Slot a parachain is in right now, which changes with every block
@@ -1018,9 +1025,10 @@ pub struct CollatorResult {
 pub struct CollatorSlotResult {
     pub chain_key: String,
     pub para_id: ParaId,
-    // session of the parachain the slot belongs to
     pub session: EpochIndex,
     pub slot: LiveSlot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub closed: Option<crate::handlers::slots::SlotResult>,
 }
 
 /// A single collator of a parachain session
@@ -1073,6 +1081,7 @@ impl CollatorsResult {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         chain_key: String,
         para_id: ParaId,
@@ -1399,15 +1408,14 @@ mod collator_tests {
                 slot: 74792625,
                 cix: Some(17),
                 owner: Some("a".to_string()),
-                pb: 3,
                 pt: 30,
-                bix: 19566017,
+                ab: vec![19566015, 19566016, 19566017],
             },
         );
         result.set_live_slots(&live);
         let serialized = serde_json::to_string(&result).unwrap();
         assert!(serialized.contains(
-            r#""ms":1,"slot":{"ix":74792625,"cix":17,"owner":"a","pb":3,"pt":30,"bix":19566017}}"#
+            r#""ms":1,"slot":{"ix":74792625,"cix":17,"owner":"a","ab":[19566015,19566016,19566017],"pt":30}}"#
         ));
         // only the parachain with an open slot has it
         assert_eq!(serialized.matches(r#""slot""#).count(), 1);
@@ -1429,7 +1437,7 @@ mod collator_tests {
             )
         };
         let off = serde_json::to_string(&new(vec![r.clone()], false, false)).unwrap();
-        assert!(!off.contains("\"ab\"") && !off.contains("msl"));
+        assert!(!off.contains("\"ab\"") && !off.contains("msl") && !off.contains("slots"));
         let on = serde_json::to_string(&new(vec![r], true, true)).unwrap();
         assert!(on.contains(r#""ab":[1,2]"#) && on.contains(r#""msl":[]"#));
     }
@@ -1487,19 +1495,19 @@ mod collator_tests {
             slot: 123,
             cix: Some(17),
             owner: Some("a".to_string()),
-            pb: 5,
             pt: 100,
-            bix: 19565900,
+            ab: vec![19565900],
         };
         let result = CollatorSlotResult {
             chain_key: "ah".into(),
             para_id: 1000,
             session: 7373,
             slot,
+            closed: None,
         };
         assert_eq!(
             serde_json::to_string(&result).unwrap(),
-            r#"{"chain_key":"ah","para_id":1000,"session":7373,"slot":{"ix":123,"cix":17,"owner":"a","pb":5,"pt":100,"bix":19565900}}"#
+            r#"{"chain_key":"ah","para_id":1000,"session":7373,"slot":{"ix":123,"cix":17,"owner":"a","ab":[19565900],"pt":100}}"#
         );
     }
 
@@ -1519,13 +1527,12 @@ mod collator_tests {
             slot: 123,
             cix: Some(17),
             owner: Some("a".to_string()),
-            pb: 5,
             pt: 100,
-            bix: 19565900,
+            ab: vec![19565900],
         });
         assert!(serde_json::to_string(&result)
             .unwrap()
-            .contains(r#""slot":{"ix":123,"cix":17,"owner":"a","pb":5,"pt":100,"bix":19565900}"#));
+            .contains(r#""slot":{"ix":123,"cix":17,"owner":"a","ab":[19565900],"pt":100}"#));
     }
 
     #[test]

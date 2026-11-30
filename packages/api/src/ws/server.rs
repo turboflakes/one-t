@@ -48,6 +48,7 @@ pub enum Methods {
     SubscribeParachains,
     SubscribeCollators,
     SubscribeCollator,
+    SubscribeSlot,
     UnsubscribeBlock,
     UnsubscribeSession,
     UnsubscribeValidator,
@@ -56,6 +57,7 @@ pub enum Methods {
     UnsubscribeParachains,
     UnsubscribeCollators,
     UnsubscribeCollator,
+    UnsubscribeSlot,
     #[default]
     NotSupported,
 }

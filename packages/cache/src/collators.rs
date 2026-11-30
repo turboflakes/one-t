@@ -87,12 +87,26 @@ pub async fn cache_collator_records(
     para_id: ParaId,
     records: &mut Records,
 ) -> Result<(), CacheError> {
+    // Note: the live slot is written after the records, so the slot closed by the block that opened
+    // the live slot is already cached when the live slot is seen
+    let result = cache_collator_closed_slots(cache, chain_key.clone(), para_id, records).await;
+    if CONFIG.cache_writer_enabled {
+        cache_collator_live_slot(cache, chain_key, para_id, records).await?;
+    }
+    result
+}
+
+async fn cache_collator_closed_slots(
+    cache: &mut Connection,
+    chain_key: ChainKey,
+    para_id: ParaId,
+    records: &mut Records,
+) -> Result<(), CacheError> {
     let config = CONFIG.clone();
     if !config.cache_writer_enabled {
         return Ok(());
     }
 
-    cache_collator_live_slot(cache, chain_key.clone(), para_id, records).await?;
     cache_collator_current_session(cache, chain_key.clone(), para_id, records).await?;
     // Note: the draw does not depend on closed slots, so it is cached even if there are no records
     cache_collator_draw(cache, para_id, records).await?;
@@ -499,6 +513,9 @@ pub async fn rehydrate_collator_records(
         .and_then(|s| serde_json::from_str(&s).ok());
     if let Some(stats) = session_stats.filter(|s| s.sbix > 0) {
         records.seed_para_session_blocks(para_id, session, stats.sbix, stats.ebix);
+        if stats.sslix > 0 {
+            records.seed_para_session_slots(para_id, session, stats.sslix, stats.eslix);
+        }
         if let Some(era) = stats.eix {
             records.seed_para_session_era(para_id, session, era, stats.esix);
         }

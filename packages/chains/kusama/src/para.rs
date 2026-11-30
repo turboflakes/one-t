@@ -27,7 +27,7 @@ use onet_core::core::ChainClient;
 use onet_core::error::OnetError;
 use onet_people_kusama as people;
 use onet_records::{
-    collators::{CollatorKind, Slot},
+    collators::{CollatorKind, SlotIndex},
     BlockNumber, EraIndex, Records,
 };
 use subxt::{
@@ -337,7 +337,7 @@ async fn fetch_collators(
 }
 
 /// Aura slot from the pre-runtime digest of the block header.
-async fn fetch_aura_slot(rpc: &ParaRpc, hash: H256) -> Result<Option<Slot>, OnetError> {
+async fn fetch_aura_slot(rpc: &ParaRpc, hash: H256) -> Result<Option<SlotIndex>, OnetError> {
     if let Some(header) = rpc.chain_get_header(Some(hash)).await? {
         let Digest { logs } = header.digest;
         for digest in logs.iter() {
