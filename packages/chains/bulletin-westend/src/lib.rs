@@ -32,6 +32,23 @@ pub mod bulletin_runtime {}
 
 use bulletin_runtime::runtime_types::bounded_collections::bounded_vec::BoundedVec;
 
+/// Fetch the RC parent block number from the persisted validation data in the block,
+/// at an already resolved block.
+pub async fn fetch_relay_parent_block_number(
+    at: &OnlineClientAtBlock<PolkadotConfig>,
+) -> Result<u64, OnetError> {
+    let extrinsics = at.extrinsics().fetch().await?;
+    if let Some(res) = extrinsics
+        .find::<bulletin_runtime::parachain_system::calls::SetValidationData>()
+        .next()
+    {
+        let extrinsic = res?;
+        return Ok(extrinsic.data.validation_data.relay_parent_number as u64);
+    }
+
+    Err(OnetError::RelayParentNumber(at.block_hash()))
+}
+
 /// Fetch the parachain session current index, at an already resolved block.
 pub async fn fetch_session_current_index(
     at: &OnlineClientAtBlock<PolkadotConfig>,

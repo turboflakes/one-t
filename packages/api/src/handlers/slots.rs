@@ -75,6 +75,9 @@ pub struct SlotResult {
     pub ab: Vec<BlockNumber>,
     // era points earned in the slot
     pub pt: u32,
+    // the slot was cut short by the relay chain, it has fewer blocks than usual
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub is_short: bool,
 }
 
 #[derive(Debug, Serialize, Default)]
@@ -173,27 +176,38 @@ pub async fn get_slots(
     })
 }
 
-/// Closed slot of a session, or the one before, where the block was authored.
-pub async fn get_closed_slot_of_block(
+/// Slots closed since the one where the block was authored, which is the first, up to the slot `until`
+/// excluded, in ascending order.
+pub async fn get_closed_slots_since_block(
     conn: &mut Connection,
     chain_key: &ChainKey,
     session: EpochIndex,
     block: BlockNumber,
-) -> Result<Option<SlotResult>, ApiError> {
+    until: SlotIndex,
+) -> Result<Vec<SlotResult>, ApiError> {
+    let mut slots = Vec::new();
     for session in [Some(session), session.checked_sub(1)]
         .iter()
         .flatten()
         .copied()
     {
         let records = get_collator_records(conn, chain_key, session).await?;
-        if let Some(slot) = session_slots(session, &records)
-            .into_iter()
-            .find(|s| s.ab.contains(&block))
-        {
-            return Ok(Some(slot));
-        }
+        slots.extend(session_slots(session, &records));
     }
-    Ok(None)
+    Ok(slots_since_block(slots, block, until))
+}
+
+fn slots_since_block(
+    mut slots: Vec<SlotResult>,
+    block: BlockNumber,
+    until: SlotIndex,
+) -> Vec<SlotResult> {
+    let Some(first) = slots.iter().find(|s| s.ab.contains(&block)).map(|s| s.ix) else {
+        return Vec::new();
+    };
+    slots.retain(|s| s.ix >= first && s.ix < until);
+    slots.sort_by_key(|s| s.ix);
+    slots
 }
 
 /// Closed slots of the collators of a session, authored or missed.
@@ -205,9 +219,9 @@ pub fn session_slots(session: EpochIndex, records: &[CollatorRecord]) -> Vec<Slo
             .points()
             .checked_div(r.produced_blocks())
             .unwrap_or_default();
-        let missed = r.missed_slots().iter().map(|ix| (*ix, Vec::new()));
-        let authored = r.slots().iter().map(|s| (s.ix, s.ab.clone()));
-        for (ix, ab) in authored.chain(missed) {
+        let missed = r.missed_slots().iter().map(|ix| (*ix, Vec::new(), false));
+        let authored = r.slots().iter().map(|s| (s.ix, s.ab.clone(), s.is_short));
+        for (ix, ab, is_short) in authored.chain(missed) {
             slots.push(SlotResult {
                 ix,
                 session,
@@ -215,6 +229,7 @@ pub fn session_slots(session: EpochIndex, records: &[CollatorRecord]) -> Vec<Slo
                 owner: r.address().clone(),
                 pt: ab.len() as u32 * points_per_block,
                 ab,
+                is_short,
             });
         }
     }
@@ -240,6 +255,7 @@ mod tests {
             owner: "5Grw".into(),
             ab: vec![1, 2],
             pt: 40,
+            is_short: false,
         }
     }
 
@@ -258,6 +274,22 @@ mod tests {
         );
         assert!(last_slots(vec![slot(1, 1, 0)], 5).len() == 1);
         assert!(last_slots(vec![slot(1, 1, 0)], 0).is_empty());
+    }
+
+    #[test]
+    fn closed_slots_since_a_block_include_the_slots_missed() {
+        let mut missed = slot(11, 1, 2);
+        missed.ab = Vec::new();
+        let mut had = slot(10, 1, 1);
+        had.ab = vec![5, 6];
+        let slots = vec![slot(12, 2, 0), missed, had, slot(8, 1, 0)];
+        // the client had block 5, the slot it is in is 13
+        let since = slots_since_block(slots.clone(), 5, 13);
+        assert_eq!(since.iter().map(|s| s.ix).collect::<Vec<_>>(), [10, 11, 12]);
+        // the slot it is in is not included, nor the slots before the one it had
+        assert_eq!(slots_since_block(slots.clone(), 5, 12).len(), 2);
+        // unknown block
+        assert!(slots_since_block(slots, 99, 13).is_empty());
     }
 
     #[test]
