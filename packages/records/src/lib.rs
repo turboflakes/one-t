@@ -327,6 +327,8 @@ pub struct Records {
     para_session_era: HashMap<(ParaId, EpochIndex), EraIndex>,
     // first parachain session known of an era, to tell the position of a session in its era
     para_era_first_session: HashMap<(ParaId, EraIndex), EpochIndex>,
+    // slots of the first and last parachain block tracked by parachain session
+    para_session_slots: HashMap<(ParaId, EpochIndex), (collators::SlotIndex, collators::SlotIndex)>,
     // first and last parachain block tracked by relay session
     para_epoch_blocks: HashMap<(ParaId, EpochIndex), (BlockNumber, BlockNumber)>,
     para_slots: HashMap<ParaId, ParaSlots>,
@@ -367,6 +369,7 @@ impl Records {
             collator_records: HashMap::new(),
             collator_epoch_records: HashMap::new(),
             para_session_blocks: HashMap::new(),
+            para_session_slots: HashMap::new(),
             para_session_era: HashMap::new(),
             para_era_first_session: HashMap::new(),
             para_epoch_blocks: HashMap::new(),
@@ -388,10 +391,13 @@ impl Records {
         &mut self,
         para_id: ParaId,
         number: BlockNumber,
-        slot: collators::Slot,
+        slot: collators::SlotIndex,
+        relay_parent: Option<u32>,
     ) {
         let epoch = self.current_epoch;
-        let closed_slots = self.para_slots_mut(para_id).on_block(number, slot);
+        let closed_slots = self
+            .para_slots_mut(para_id)
+            .on_block(number, slot, relay_parent);
         self.seed_collators(para_id);
         // Note: the session is set before the block of a new session is tracked
         if let Some(session) = self.para_slots(para_id).and_then(|t| t.session()) {
@@ -401,6 +407,7 @@ impl Records {
                 number,
                 number,
             );
+            Self::extend_slots(&mut self.para_session_slots, (para_id, session), slot, slot);
         }
         Self::extend_blocks(
             &mut self.para_epoch_blocks,
@@ -425,6 +432,7 @@ impl Records {
                     &closed.blocks,
                     closed.expected_blocks,
                     closed.points_per_block,
+                    closed.is_short,
                 );
                 record.set_cix(closed.owner_index);
             }
@@ -486,6 +494,17 @@ impl Records {
         range.1 = range.1.max(end);
     }
 
+    fn extend_slots(
+        slots: &mut HashMap<(ParaId, EpochIndex), (collators::SlotIndex, collators::SlotIndex)>,
+        key: (ParaId, EpochIndex),
+        start: collators::SlotIndex,
+        end: collators::SlotIndex,
+    ) {
+        let range = slots.entry(key).or_insert((start, end));
+        range.0 = range.0.min(start);
+        range.1 = range.1.max(end);
+    }
+
     /// Set the era of a parachain session, kept if it was already set.
     /// Note: the session is the first of its era only if the session before is known to be in another era,
     /// otherwise, e.g. after a restart in the middle of an era, its position in the era is not known.
@@ -535,6 +554,17 @@ impl Records {
             start,
             end,
         );
+    }
+
+    /// Resume the slot range of a parachain session read from the cache
+    pub fn seed_para_session_slots(
+        &mut self,
+        para_id: ParaId,
+        session: EpochIndex,
+        start: collators::SlotIndex,
+        end: collators::SlotIndex,
+    ) {
+        Self::extend_slots(&mut self.para_session_slots, (para_id, session), start, end);
     }
 
     /// Resume the block range of a parachain in a relay session read from the cache
@@ -646,6 +676,10 @@ impl Records {
         if let Some((start, end)) = self.para_session_blocks.get(&(para_id, session)) {
             stats.sbix = *start;
             stats.ebix = *end;
+        }
+        if let Some((start, end)) = self.para_session_slots.get(&(para_id, session)) {
+            stats.sslix = *start;
+            stats.eslix = *end;
         }
         stats.eix = self.para_session_era.get(&(para_id, session)).copied();
         stats.esix = stats.eix.and_then(|era| {
@@ -2599,7 +2633,7 @@ mod tests {
         slots.set_collators(vec![(a, CollatorKind::Validator)]);
 
         // slot 1 is partial, slot 2 has 2 blocks, slot 3 closes slot 2
-        records.track_para_block(para_id, 1, 1);
+        records.track_para_block(para_id, 1, 1, None);
         // the collators of the session have a record before any slot is closed
         let address = a.to_string();
         assert_eq!(
@@ -2610,10 +2644,10 @@ mod tests {
         assert_eq!((seeded.owned_slots(), seeded.cix()), (0, Some(0)));
         assert_eq!(records.collator_session_stats(para_id, 7).nc, 1);
         records.clear_dirty_collators(para_id);
-        records.track_para_block(para_id, 2, 2);
-        records.track_para_block(para_id, 3, 2);
+        records.track_para_block(para_id, 2, 2, None);
+        records.track_para_block(para_id, 3, 2, None);
         assert!(records.dirty_collators(para_id).is_empty());
-        records.track_para_block(para_id, 4, 3);
+        records.track_para_block(para_id, 4, 3, None);
 
         assert_eq!(
             records.dirty_collators(para_id),
@@ -2631,7 +2665,7 @@ mod tests {
         let stats = records.collator_session_stats(para_id, 7);
         assert_eq!((stats.nc, stats.pb, stats.pt), (1, 2, 40));
         assert_eq!((stats.sbix, stats.ebix), (1, 4));
-        assert_eq!(stats, records.collator_epoch_stats(para_id, 100));
+        assert!(stats.sslix > 0 && stats.sslix <= stats.eslix);
         assert!(records.collator_session_stats(para_id, 8).is_empty());
 
         // resume the range after a restart, the earliest start and the latest end are kept

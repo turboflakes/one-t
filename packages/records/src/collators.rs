@@ -24,7 +24,7 @@ use log::warn;
 use serde::{Deserialize, Serialize};
 use subxt::utils::AccountId32;
 
-pub type Slot = u64;
+pub type SlotIndex = u64;
 
 /// Maximum number of consecutive empty slots we are willing to attribute to their
 /// owners. Anything above is considered downtime of the indexer or the chain.
@@ -79,7 +79,7 @@ pub struct CollationIndex {
     // slot the validator is collating right now and the blocks produced so far in it,
     // these are not cached with the draw, they are set by the api from `LiveSlot`
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub slot: Option<Slot>,
+    pub slot: Option<SlotIndex>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pb: Option<u32>,
     // era points earned so far in that slot
@@ -92,19 +92,29 @@ pub struct CollationIndex {
 pub struct LiveSlot {
     // slot index, Note: alias to read the values cached before the rename
     #[serde(rename = "ix", alias = "slot")]
-    pub slot: Slot,
+    pub slot: SlotIndex,
     // position of the slot owner in the collators of the session and its address
     pub cix: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<SS58>,
-    // blocks produced in the slot so far
-    pub pb: u32,
+    // block numbers authored in the slot so far
+    #[serde(default)]
+    pub ab: Vec<BlockNumber>,
     // era points earned in the slot so far
     #[serde(default)]
     pub pt: u32,
-    // last parachain block followed, the one that is in the slot
-    #[serde(default)]
-    pub bix: BlockNumber,
+}
+
+impl LiveSlot {
+    /// Blocks authored in the slot so far
+    pub fn blocks(&self) -> u32 {
+        self.ab.len() as u32
+    }
+
+    /// Last parachain block followed, the one that is in the slot
+    pub fn last_block(&self) -> Option<BlockNumber> {
+        self.ab.last().copied()
+    }
 }
 
 impl CollationIndex {
@@ -122,7 +132,7 @@ impl CollationIndex {
     pub fn set_live(&mut self, live: &LiveSlot) {
         if live.cix == Some(self.cix) {
             self.slot = Some(live.slot);
-            self.pb = Some(live.pb);
+            self.pb = Some(live.blocks());
             self.pt = Some(live.pt);
         }
     }
@@ -162,7 +172,22 @@ pub struct CollatorRecord {
     produced_block_numbers: Vec<BlockNumber>,
     // slots owned where no block was produced at all
     #[serde(rename = "msl")]
-    missed_slots: Vec<Slot>,
+    missed_slots: Vec<SlotIndex>,
+    // slots owned where at least one block was produced, with the blocks produced in each
+    #[serde(default)]
+    slots: Vec<Slot>,
+}
+
+/// A slot owned by a collator in which blocks were produced
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Slot {
+    // slot index
+    pub ix: SlotIndex,
+    // block numbers produced in the slot
+    pub ab: Vec<BlockNumber>,
+    // the slot was cut short by the relay chain, relay parents were skipped, so it has fewer blocks than usual
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_short: bool,
 }
 
 /// Counters of a collator, serialized to the validators response
@@ -239,6 +264,10 @@ impl CollatorKindCounter {
     }
 }
 
+fn is_zero_slot(slot: &SlotIndex) -> bool {
+    *slot == 0
+}
+
 /// Counters of the collators of a parachain in a session
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CollatorSessionStats {
@@ -253,6 +282,11 @@ pub struct CollatorSessionStats {
     pub sbix: BlockNumber,
     #[serde(default)]
     pub ebix: BlockNumber,
+    // slots of the first and last parachain block tracked in the session, only set for parachain sessions
+    #[serde(default, skip_serializing_if = "is_zero_slot")]
+    pub sslix: SlotIndex,
+    #[serde(default, skip_serializing_if = "is_zero_slot")]
+    pub eslix: SlotIndex,
     // number of collators with slots closed in the session
     pub nc: u32,
     // owned slots
@@ -336,10 +370,11 @@ impl CollatorRecord {
     /// Add a closed slot to the record
     pub fn add_slot(
         &mut self,
-        slot: Slot,
+        slot: SlotIndex,
         blocks: &[BlockNumber],
         expected_blocks: u32,
         points_per_block: u32,
+        is_short: bool,
     ) {
         self.owned_slots += 1;
         self.expected_blocks += expected_blocks;
@@ -348,6 +383,12 @@ impl CollatorRecord {
         self.produced_block_numbers.extend_from_slice(blocks);
         if blocks.is_empty() {
             self.missed_slots.push(slot);
+        } else {
+            self.slots.push(Slot {
+                ix: slot,
+                ab: blocks.to_vec(),
+                is_short,
+            });
         }
     }
 
@@ -363,12 +404,21 @@ impl CollatorRecord {
         self.produced_blocks
     }
 
+    /// Era points earned by the produced blocks
+    pub fn points(&self) -> u32 {
+        self.points
+    }
+
     pub fn produced_block_numbers(&self) -> &[BlockNumber] {
         &self.produced_block_numbers
     }
 
-    pub fn missed_slots(&self) -> &[Slot] {
+    pub fn missed_slots(&self) -> &[SlotIndex] {
         &self.missed_slots
+    }
+
+    pub fn slots(&self) -> &[Slot] {
+        &self.slots
     }
 
     /// Missed slot ratio: 1 - produced / expected, clamped to [0, 1]
@@ -385,7 +435,7 @@ impl CollatorRecord {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClosedSlot {
     pub session: EpochIndex,
-    pub slot: Slot,
+    pub slot: SlotIndex,
     pub owner: Option<(AccountId32, CollatorKind)>,
     // position of the owner in the collators of the session
     pub owner_index: Option<u32>,
@@ -393,15 +443,19 @@ pub struct ClosedSlot {
     pub expected_blocks: u32,
     // era points per block in force when the slot was closed
     pub points_per_block: u32,
+    // the slot was cut short by the relay chain, its expected blocks are already reduced
+    pub is_short: bool,
 }
 
 #[derive(Debug, Clone)]
 struct OpenSlot {
-    slot: Slot,
+    slot: SlotIndex,
     owner: Option<AccountId32>,
     blocks: Vec<BlockNumber>,
     // first slot observed after (re)start, the slot start is unknown
     partial: bool,
+    // relay parents were skipped between blocks of the slot
+    short: bool,
 }
 
 /// Follows the parachain block by block and closes slots, attributing them to their owners.
@@ -417,6 +471,8 @@ pub struct ParaSlots {
     // collators before the last rotation, kept to compare slot owners right after a rotation
     previous_collators: Option<Vec<(AccountId32, CollatorKind)>>,
     open_slot: Option<OpenSlot>,
+    // relay parent of the last block followed, to find the relay parents skipped
+    last_relay_parent: Option<u32>,
 }
 
 impl ParaSlots {
@@ -474,6 +530,7 @@ impl ParaSlots {
     /// Forget the open slot, used when blocks could not be followed continuously.
     pub fn break_continuity(&mut self) {
         self.open_slot = None;
+        self.last_relay_parent = None;
     }
 
     /// Slot the parachain is currently in, the one of the last block followed
@@ -489,14 +546,13 @@ impl ParaSlots {
             slot: open.slot,
             cix,
             owner: open.owner.map(|owner| owner.to_string()),
-            pb: open.blocks.len() as u32,
             pt: open.blocks.len() as u32 * self.points_per_block,
-            bix: self.last_block.unwrap_or_default(),
+            ab: open.blocks.clone(),
         })
     }
 
     /// Owner of a slot according to the current set of collators.
-    pub fn slot_owner(&self, slot: Slot) -> Option<&(AccountId32, CollatorKind)> {
+    pub fn slot_owner(&self, slot: SlotIndex) -> Option<&(AccountId32, CollatorKind)> {
         if self.collators.is_empty() {
             return None;
         }
@@ -504,9 +560,16 @@ impl ParaSlots {
             .get((slot % self.collators.len() as u64) as usize)
     }
 
-    /// Process a block authored in `slot`. Blocks must be given in ascending order.
-    /// Returns the slots closed by this block.
-    pub fn on_block(&mut self, number: BlockNumber, slot: Slot) -> Vec<ClosedSlot> {
+    /// Process a block authored in `slot` on top of the relay chain block `relay_parent`, if known.
+    /// Blocks must be given in ascending order. Returns the slots closed by this block.
+    /// Note: a slot is short when relay parents are skipped between two of its blocks, as it happens
+    /// when the relay chain changes session. The slots keep their time, so the blocks are not made up.
+    pub fn on_block(
+        &mut self,
+        number: BlockNumber,
+        slot: SlotIndex,
+        relay_parent: Option<u32>,
+    ) -> Vec<ClosedSlot> {
         let mut closed_slots = Vec::new();
         if let Some(last) = self.last_block {
             if number <= last {
@@ -515,10 +578,18 @@ impl ParaSlots {
             }
         }
         self.last_block = Some(number);
+        let skipped = matches!(
+            (self.last_relay_parent, relay_parent),
+            (Some(last), Some(parent)) if parent > last + 1
+        );
+        if relay_parent.is_some() {
+            self.last_relay_parent = relay_parent;
+        }
 
         match self.open_slot.take() {
             Some(mut open) if open.slot == slot => {
                 open.blocks.push(number);
+                open.short |= skipped;
                 self.open_slot = Some(open);
             }
             Some(open) if open.slot < slot => {
@@ -536,6 +607,7 @@ impl ParaSlots {
                             missed,
                             self.slot_owner(missed).copied(),
                             Vec::new(),
+                            false,
                         ));
                     }
                 }
@@ -555,12 +627,13 @@ impl ParaSlots {
         closed_slots
     }
 
-    fn new_open_slot(&self, slot: Slot, number: BlockNumber, partial: bool) -> OpenSlot {
+    fn new_open_slot(&self, slot: SlotIndex, number: BlockNumber, partial: bool) -> OpenSlot {
         OpenSlot {
             slot,
             owner: self.slot_owner(slot).map(|(a, _)| *a),
             blocks: vec![number],
             partial,
+            short: false,
         }
     }
 
@@ -574,15 +647,16 @@ impl ParaSlots {
                 .find(|(c, _)| *c == a)
                 .map(|(c, k)| (*c, *k))
         });
-        self.closed_slot(open.slot, owner, open.blocks)
+        self.closed_slot(open.slot, owner, open.blocks, open.short)
     }
 
     // ASSUMPTION: a slot is credited to the parachain session in which it closes.
     fn closed_slot(
         &self,
-        slot: Slot,
+        slot: SlotIndex,
         owner: Option<(AccountId32, CollatorKind)>,
         blocks: Vec<BlockNumber>,
+        is_short: bool,
     ) -> Option<ClosedSlot> {
         let owner_index = owner.as_ref().and_then(|(account, _)| {
             self.collators
@@ -596,8 +670,13 @@ impl ParaSlots {
             owner,
             owner_index,
             blocks,
-            expected_blocks: self.blocks_per_slot as u32,
+            // Note: half of the blocks are expected from a slot cut short by the relay chain
+            expected_blocks: match is_short {
+                true => self.blocks_per_slot as u32 / 2,
+                false => self.blocks_per_slot as u32,
+            },
             points_per_block: self.points_per_block,
+            is_short,
         })
     }
 }
@@ -627,11 +706,11 @@ mod tests {
     fn first_slot_is_dropped_and_full_slot_is_closed() {
         let mut t = tracker();
         // slot 3 (owner idx 0) partial, slot 4 (owner idx 1) full, slot 5 starts
-        assert!(t.on_block(1, 3).is_empty());
-        assert!(t.on_block(2, 4).is_empty());
-        assert!(t.on_block(3, 4).is_empty());
-        assert!(t.on_block(4, 4).is_empty());
-        let closed = t.on_block(5, 5);
+        assert!(t.on_block(1, 3, None).is_empty());
+        assert!(t.on_block(2, 4, None).is_empty());
+        assert!(t.on_block(3, 4, None).is_empty());
+        assert!(t.on_block(4, 4, None).is_empty());
+        let closed = t.on_block(5, 5, None);
         assert_eq!(closed.len(), 1);
         assert_eq!(closed[0].slot, 4);
         assert_eq!(closed[0].session, 10);
@@ -641,13 +720,38 @@ mod tests {
     }
 
     #[test]
+    fn slot_with_skipped_relay_parents_is_short_and_expects_half_the_blocks() {
+        let mut t = tracker();
+        // slot 3 is partial, slot 4 jumps from relay parent 11 to 14 in the middle of the slot
+        t.on_block(1, 3, Some(10));
+        t.on_block(2, 4, Some(10));
+        t.on_block(3, 4, Some(11));
+        t.on_block(4, 4, Some(14));
+        let closed = t.on_block(5, 5, Some(15));
+        assert_eq!(closed.len(), 1);
+        assert!(closed[0].is_short);
+        assert_eq!(closed[0].expected_blocks, 1);
+        assert_eq!(closed[0].blocks, vec![2, 3, 4]);
+        // a jump between slots, or consecutive relay parents, do not make a slot short
+        let closed = t.on_block(6, 6, Some(20));
+        assert!(!closed[0].is_short);
+        assert_eq!(closed[0].expected_blocks, 3);
+        let closed = t.on_block(7, 7, Some(21));
+        assert!(!closed[0].is_short);
+        // an unknown relay parent never makes a slot short
+        t.on_block(8, 7, None);
+        t.on_block(9, 7, Some(21));
+        assert!(!t.on_block(10, 8, Some(22))[0].is_short);
+    }
+
+    #[test]
     fn skipped_slots_are_closed_without_blocks() {
         let mut t = tracker();
-        t.on_block(1, 3);
-        t.on_block(2, 4);
-        t.on_block(3, 4);
+        t.on_block(1, 3, None);
+        t.on_block(2, 4, None);
+        t.on_block(3, 4, None);
         // slots 5 (idx 2) and 6 (idx 0) have no blocks, slot 7 (idx 1) starts
-        let closed = t.on_block(4, 7);
+        let closed = t.on_block(4, 7, None);
         assert_eq!(closed.len(), 3);
         assert_eq!(closed[0].blocks, vec![2, 3]);
         assert_eq!(closed[1].owner_index, Some(2));
@@ -683,7 +787,7 @@ mod tests {
     fn live_slot_is_the_open_slot_and_its_owner() {
         let mut t = tracker();
         assert_eq!(t.live_slot(), None);
-        t.on_block(1, 4);
+        t.on_block(1, 4, None);
         // slot 4 belongs to the collator at index 1
         assert_eq!(
             t.live_slot(),
@@ -691,24 +795,23 @@ mod tests {
                 slot: 4,
                 cix: Some(1),
                 owner: Some(acc(1).to_string()),
-                pb: 1,
                 pt: 20,
-                bix: 1
+                ab: vec![1],
             })
         );
-        t.on_block(2, 4);
-        assert_eq!(t.live_slot().unwrap().pb, 2);
-        assert_eq!(t.live_slot().unwrap().bix, 2);
-        t.on_block(3, 5);
+        t.on_block(2, 4, None);
+        assert_eq!(t.live_slot().unwrap().blocks(), 2);
+        assert_eq!(t.live_slot().unwrap().ab, vec![1, 2]);
+        assert_eq!(t.live_slot().unwrap().last_block(), Some(2));
+        t.on_block(3, 5, None);
         assert_eq!(
             t.live_slot(),
             Some(LiveSlot {
                 slot: 5,
                 cix: Some(2),
                 owner: Some(acc(2).to_string()),
-                pb: 1,
                 pt: 20,
-                bix: 3
+                ab: vec![3],
             })
         );
 
@@ -728,17 +831,17 @@ mod tests {
     #[test]
     fn already_processed_blocks_are_ignored() {
         let mut t = tracker();
-        t.on_block(5, 3);
-        t.on_block(5, 4);
-        t.on_block(4, 4);
+        t.on_block(5, 3, None);
+        t.on_block(5, 4, None);
+        t.on_block(4, 4, None);
         assert_eq!(t.last_block(), Some(5));
     }
 
     #[test]
     fn summary_uses_abbreviations() {
         let mut r = CollatorRecord::new("a".to_string(), CollatorKind::Validator);
-        r.add_slot(4, &[1, 2], 2, 20);
-        r.add_slot(5, &[], 2, 20);
+        r.add_slot(4, &[1, 2], 2, 20, false);
+        r.add_slot(5, &[], 2, 20, false);
         assert_eq!(
             serde_json::to_string(&r.summary()).unwrap(),
             r#"{"kind":"v","os":2,"eb":4,"pb":2,"pt":40,"ms":1}"#
@@ -766,7 +869,7 @@ mod tests {
     #[test]
     fn summary_without_kind_omits_kind() {
         let mut r = CollatorRecord::new("a".to_string(), CollatorKind::Validator);
-        r.add_slot(4, &[1, 2], 2, 20);
+        r.add_slot(4, &[1, 2], 2, 20, false);
         assert_eq!(
             serde_json::to_string(&r.summary_without_kind()).unwrap(),
             r#"{"os":1,"eb":2,"pb":2,"pt":40,"ms":0}"#
@@ -790,9 +893,9 @@ mod tests {
     #[test]
     fn summaries_are_added_without_kind() {
         let mut a = CollatorRecord::new("a".to_string(), CollatorKind::Validator);
-        a.add_slot(4, &[1, 2], 2, 20);
+        a.add_slot(4, &[1, 2], 2, 20, false);
         let mut b = CollatorRecord::new("a".to_string(), CollatorKind::Validator);
-        b.add_slot(5, &[], 2, 10);
+        b.add_slot(5, &[], 2, 10, false);
         let mut total = CollatorSummary::default();
         assert!(total.is_empty());
         total.add(&a.summary_without_kind());
@@ -806,9 +909,9 @@ mod tests {
     #[test]
     fn session_stats_sum_collators() {
         let mut a = CollatorRecord::new("a".to_string(), CollatorKind::Validator);
-        a.add_slot(4, &[1, 2], 2, 20);
+        a.add_slot(4, &[1, 2], 2, 20, false);
         let mut b = CollatorRecord::new("b".to_string(), CollatorKind::Invulnerable);
-        b.add_slot(5, &[], 2, 20);
+        b.add_slot(5, &[], 2, 20, false);
         let mut stats = CollatorSessionStats::default();
         assert!(stats.is_empty());
         stats.add(&a);
@@ -831,8 +934,8 @@ mod tests {
     fn record_msr() {
         let mut r = CollatorRecord::new("a".to_string(), CollatorKind::Validator);
         assert_eq!(r.msr(), None);
-        r.add_slot(4, &[1, 2, 3], 3, 0);
-        r.add_slot(5, &[], 3, 0);
+        r.add_slot(4, &[1, 2, 3], 3, 0, false);
+        r.add_slot(5, &[], 3, 0, false);
         assert_eq!(r.owned_slots(), 2);
         assert_eq!(r.produced_blocks(), 3);
         assert_eq!(r.missed_slots(), &[5]);

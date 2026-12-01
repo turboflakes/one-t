@@ -33,6 +33,7 @@ use crate::handlers::{
         get_predictions,
     },
     sessions::{get_session_by_index, get_sessions},
+    slots::{get_current_slot, get_slots},
     validators::{
         get_cohort_validators_grades, get_cohorts, get_era_validators_grades, get_eras,
         get_peer_by_authority, get_validator_by_stash, get_validator_grade_by_stash,
@@ -93,6 +94,12 @@ pub fn routes(cfg: &mut web::ServiceConfig) {
                     web::scope("/collators")
                         .route("/{stash}", web::get().to(get_collator_by_stash))
                         .route("", web::get().to(get_collators)),
+                )
+                // SLOTS routes
+                .service(
+                    web::scope("/slots")
+                        .route("/current", web::get().to(get_current_slot))
+                        .route("", web::get().to(get_slots)),
                 )
                 // COHORTS routes (endpoint specific for DN program)
                 .service(

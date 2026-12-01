@@ -174,6 +174,12 @@ pub fn find_collator(
                 chain_key, session
             ))
         })?;
+    // Note: the slot the parachain is in only makes sense here if it belongs to the collator
+    let slot = slot.filter(|s| {
+        s.owner
+            .as_ref()
+            .is_some_and(|o| AccountId32::from_str(o).is_ok_and(|a| a == *account))
+    });
     Ok(CollatorByStashResult {
         chain_key,
         para_id,
@@ -184,6 +190,7 @@ pub fn find_collator(
 }
 
 /// Get the collators of a parachain session, the current one if `session` is current
+#[allow(clippy::too_many_arguments)]
 pub async fn get_collators_result(
     conn: &mut Connection,
     chain_key: &ChainKey,
@@ -205,29 +212,7 @@ pub async fn get_collators_result(
         _ => current_session.unwrap_or_default(),
     };
 
-    let record_keys: Vec<String> = redis::cmd("SMEMBERS")
-        .arg(CacheKey::CollatorKeysBySession(
-            chain_key.clone(),
-            session_index,
-        ))
-        .query_async(&mut *conn)
-        .await
-        .map_err(CacheError::RedisCMDError)?;
-
-    let mut data: Vec<CollatorRecord> = Vec::new();
-    for key in record_keys {
-        let serialized: Option<String> = redis::cmd("HGET")
-            .arg(&key)
-            .arg("record")
-            .query_async(&mut *conn)
-            .await
-            .map_err(CacheError::RedisCMDError)?;
-        match serialized.map(|s| serde_json::from_str::<CollatorRecord>(&s)) {
-            Some(Ok(record)) => data.push(record),
-            Some(Err(e)) => warn!("Collator record {key} could not be read: {e}"),
-            None => {}
-        }
-    }
+    let data = get_collator_records(conn, chain_key, session_index).await?;
 
     let para_id = get_para_id(conn, chain_key).await?;
 
@@ -278,6 +263,35 @@ pub async fn get_collators_result(
     }
 
     Ok(result)
+}
+
+/// Records of the collators of a parachain session.
+pub async fn get_collator_records(
+    conn: &mut Connection,
+    chain_key: &ChainKey,
+    session: EpochIndex,
+) -> Result<Vec<CollatorRecord>, ApiError> {
+    let record_keys: Vec<String> = redis::cmd("SMEMBERS")
+        .arg(CacheKey::CollatorKeysBySession(chain_key.clone(), session))
+        .query_async(&mut *conn)
+        .await
+        .map_err(CacheError::RedisCMDError)?;
+
+    let mut data: Vec<CollatorRecord> = Vec::new();
+    for key in record_keys {
+        let serialized: Option<String> = redis::cmd("HGET")
+            .arg(&key)
+            .arg("record")
+            .query_async(&mut *conn)
+            .await
+            .map_err(CacheError::RedisCMDError)?;
+        match serialized.map(|s| serde_json::from_str::<CollatorRecord>(&s)) {
+            Some(Ok(record)) => data.push(record),
+            Some(Err(e)) => warn!("Collator record {key} could not be read: {e}"),
+            None => {}
+        }
+    }
+    Ok(data)
 }
 
 /// Parachain id of a chain as followed by the indexer, the configured one if it is not cached yet.
@@ -339,4 +353,40 @@ pub async fn attach_collation_live(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_collator_keeps_the_slot_only_if_it_belongs_to_the_collator() {
+        let a = AccountId32([1; 32]);
+        let b = AccountId32([2; 32]);
+        let result = |owner: &AccountId32| {
+            let mut result = CollatorsResult::new(
+                "ah".into(),
+                1000,
+                7,
+                Default::default(),
+                vec![
+                    CollatorRecord::new(a.to_string(), CollatorKind::Validator),
+                    CollatorRecord::new(b.to_string(), CollatorKind::Validator),
+                ],
+                false,
+                false,
+            );
+            result.slot = Some(LiveSlot {
+                slot: 5,
+                owner: Some(owner.to_string()),
+                ..Default::default()
+            });
+            result
+        };
+        let found = find_collator(result(&a), &a, &a.to_string()).unwrap();
+        assert_eq!(found.slot.map(|s| s.slot), Some(5));
+        let found = find_collator(result(&b), &a, &a.to_string()).unwrap();
+        assert!(found.slot.is_none());
+        assert_eq!(found.collator.address, a.to_string());
+    }
 }

@@ -29,5 +29,6 @@ pub mod params;
 pub mod pool;
 pub mod predictions;
 pub mod sessions;
+pub mod slots;
 pub mod validators;
 pub mod ws;
