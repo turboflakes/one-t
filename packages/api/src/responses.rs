@@ -1027,8 +1027,8 @@ pub struct CollatorSlotResult {
     pub para_id: ParaId,
     pub session: EpochIndex,
     pub slot: LiveSlot,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub closed: Option<crate::handlers::slots::SlotResult>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub closed: Vec<crate::handlers::slots::SlotResult>,
 }
 
 /// A single collator of a parachain session
@@ -1503,7 +1503,7 @@ mod collator_tests {
             para_id: 1000,
             session: 7373,
             slot,
-            closed: None,
+            closed: Vec::new(),
         };
         assert_eq!(
             serde_json::to_string(&result).unwrap(),

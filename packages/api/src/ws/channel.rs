@@ -26,7 +26,7 @@ use crate::{
         attach_collation_live, find_collator, get_collators_result, get_live_slot, get_para_id,
     },
     handlers::sessions::{get_para_current_session, get_para_session_result, get_session_data},
-    handlers::slots::get_closed_slot_of_block,
+    handlers::slots::get_closed_slots_since_block,
     handlers::validators::attach_last_authored_block,
     responses::{
         AuthorityKey, AuthorityKeyCache, BlockResult, BlocksResult, CacheMap, CollatorSlotResult,
@@ -1177,9 +1177,9 @@ impl Channel {
         let para_id = get_para_id(conn, chain_key).await?;
         let closed = match pushed_block {
             Some(block) if !slot.ab.contains(&block) => {
-                get_closed_slot_of_block(conn, chain_key, session, block).await?
+                get_closed_slots_since_block(conn, chain_key, session, block, slot.slot).await?
             }
-            _ => None,
+            _ => Vec::new(),
         };
         let resp = WsResponseMessage {
             r#type: String::from("slot"),
