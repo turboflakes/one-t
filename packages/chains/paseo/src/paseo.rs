@@ -45,11 +45,11 @@ use onet_asset_hub_paseo::{
     fetch_relay_parent_block_number, fetch_total_issuance, AssetHubCall, NominationPoolsCall,
 };
 use onet_cache::{
-    cache_best_block, cache_board_limits_at_session, cache_collator_records, cache_finalized_block,
-    cache_network_stats_at_session, cache_nomination_pool, cache_nomination_pool_nominees,
-    cache_nomination_pool_stats, cache_para_id, cache_records, cache_records_at_new_session,
-    cache_validator_profile, cache_validator_profile_only, cache_waiting_validator,
-    rehydrate_collator_records,
+    cache_best_block, cache_block_author, cache_board_limits_at_session, cache_collator_records,
+    cache_finalized_block, cache_network_stats_at_session, cache_nomination_pool,
+    cache_nomination_pool_nominees, cache_nomination_pool_stats, cache_para_id, cache_records,
+    cache_records_at_new_session, cache_validator_profile, cache_validator_profile_only,
+    cache_waiting_validator, rehydrate_collator_records,
 };
 use onet_cache::{
     error::CacheError,
@@ -118,7 +118,7 @@ use subxt_signer::sr25519::Keypair;
 pub mod relay_runtime {}
 
 use crate::custom_types::PreDigest;
-use crate::para::process_para_block;
+use crate::para::{aura_slot, fetch_block_author, process_para_block};
 use onet_chains::SupportedParasRuntime;
 
 use relay_runtime::{
@@ -291,8 +291,22 @@ pub async fn init_and_subscribe_on_chain_events(onet: &Onet) -> Result<(), OnetE
     let mut blocks_sub = rc_api.stream_best_blocks().await?;
     while let Some(Ok(best_block)) = blocks_sub.next().await {
         info!("RC Block #{:?} best received", best_block.number());
+        // Note: the authority index of the author is in the header already received
+        let author = match authority_index(&best_block.header().digest) {
+            Some(index) => {
+                fetch_relay_block_author(onet, best_block.number(), best_block.hash(), index).await
+            }
+            None => None,
+        };
         // update records best_block number
-        process_best_block(onet, &mut records, ChainKey::RC, best_block.number()).await?;
+        process_best_block(
+            onet,
+            &mut records,
+            ChainKey::RC,
+            best_block.number(),
+            author,
+        )
+        .await?;
 
         // fetch latest finalized block
         let finalized_block_hash = onet.rpc().chain_get_finalized_head().await?;
@@ -356,6 +370,7 @@ pub async fn process_best_block(
     records: &mut Records,
     chain_key: ChainKey,
     block_number: BlockNumber,
+    author: Option<String>,
 ) -> Result<(), OnetError> {
     // update best block number
     match chain_key {
@@ -371,7 +386,7 @@ pub async fn process_best_block(
         return Ok(());
     }
     let mut cache = onet.cache.get().await.map_err(CacheError::RedisPoolError)?;
-    cache_best_block(&mut cache, chain_key, block_number).await?;
+    cache_best_block(&mut cache, chain_key, block_number, author).await?;
 
     Ok(())
 }
@@ -393,6 +408,8 @@ pub async fn process_finalized_block(
         ah_api,
         ah_rpc,
     } = setup_processing_context(onet, rc_block_number).await?;
+
+    try_cache_relay_block_author(onet, rc_block_number, rc_block_hash).await;
 
     // Process RC events
     // Note: metadata is now resolved automatically per spec_version by subxt's
@@ -466,10 +483,11 @@ pub async fn try_run_subscribe_best_para(runtime: SupportedParasRuntime) -> Resu
 pub async fn subscribe_best_para(runtime: SupportedParasRuntime) -> Result<(), OnetError> {
     let onet = Onet::shared().await;
     let chain_key = para_chain_key(runtime);
-    let api = match runtime {
-        SupportedParasRuntime::PeoplePaseo => onet.people_client(),
-        _ => onet.asset_hub_client(),
+    let chain = match runtime {
+        SupportedParasRuntime::PeoplePaseo => onet.people(),
+        _ => onet.asset_hub(),
     };
+    let api = chain.client.clone();
     let mut cache = onet.cache.get().await.map_err(CacheError::RedisPoolError)?;
     let mut blocks_sub = api.stream_best_blocks().await?;
     while let Some(Ok(best_block)) = blocks_sub.next().await {
@@ -478,9 +496,110 @@ pub async fn subscribe_best_para(runtime: SupportedParasRuntime) -> Result<(), O
             chain_key.to_string().to_uppercase(),
             best_block.number()
         );
-        cache_best_block(&mut cache, chain_key.clone(), best_block.number()).await?;
+        // Note: the parent hash and the slot are in the header already received
+        let header = best_block.header();
+        let author = match aura_slot(&header.digest) {
+            Some(slot) => {
+                try_fetch_para_block_author(
+                    chain,
+                    runtime,
+                    best_block.number(),
+                    header.parent_hash,
+                    slot,
+                )
+                .await
+            }
+            None => None,
+        };
+        cache_best_block(&mut cache, chain_key.clone(), best_block.number(), author).await?;
     }
     Err(OnetError::SubscriptionFinished)
+}
+
+/// Address of the author of a relay chain block, given its authority index.
+/// Note: the author is additional information, so a failure is only logged.
+async fn fetch_relay_block_author(
+    onet: &Onet,
+    number: BlockNumber,
+    hash: H256,
+    index: AuthorityIndex,
+) -> Option<String> {
+    if !CONFIG.cache_writer_enabled {
+        return None;
+    }
+    let result: Result<Option<String>, OnetError> = async {
+        let at = onet.client().at_block(hash).await?;
+        let authorities = super::storage::fetch_authorities(&at).await?;
+        Ok(authorities.get(index as usize).map(|a| a.to_string()))
+    }
+    .await;
+    result.unwrap_or_else(|e| {
+        warn!("Author of RC block {number} not fetched: {e:?}");
+        None
+    })
+}
+
+/// Cache the author of a relay chain finalized block.
+/// Note: the relay chain finalized block is cached along with the session stats, not here.
+async fn try_cache_relay_block_author(onet: &Onet, number: BlockNumber, hash: H256) {
+    if !CONFIG.cache_writer_enabled {
+        return;
+    }
+    let result: Result<(), OnetError> = async {
+        let Some(index) = get_authority_index(onet.rpc(), Some(hash)).await? else {
+            return Ok(());
+        };
+        if let Some(author) = fetch_relay_block_author(onet, number, hash, index).await {
+            let mut cache = onet.cache.get().await.map_err(CacheError::RedisPoolError)?;
+            cache_block_author(&mut cache, ChainKey::RC, number, author).await?;
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(e) = result {
+        warn!("Author of RC block {number} not cached: {e:?}");
+    }
+}
+
+/// Address of the author of a parachain block, given its parent and aura slot.
+/// Note: the author is additional information, so a failure is only logged.
+async fn try_fetch_para_block_author(
+    chain: &ChainClient,
+    runtime: SupportedParasRuntime,
+    number: BlockNumber,
+    parent_hash: H256,
+    slot: u64,
+) -> Option<String> {
+    match fetch_block_author(chain, runtime, parent_hash, slot).await {
+        Ok(author) => author.map(|a| a.to_string()),
+        Err(e) => {
+            warn!("{runtime}: author of block {number} not fetched: {e:?}");
+            None
+        }
+    }
+}
+
+/// Address of the author of a parachain block for which the header is not yet fetched.
+async fn fetch_para_block_author(
+    chain: &ChainClient,
+    runtime: SupportedParasRuntime,
+    number: BlockNumber,
+    hash: H256,
+) -> Option<String> {
+    if !CONFIG.cache_writer_enabled {
+        return None;
+    }
+    match chain.rpc.chain_get_header(Some(hash)).await {
+        Ok(Some(header)) => {
+            let slot = aura_slot(&header.digest)?;
+            try_fetch_para_block_author(chain, runtime, number, header.parent_hash, slot).await
+        }
+        Ok(None) => None,
+        Err(e) => {
+            warn!("{runtime}: header of block {number} not fetched: {e:?}");
+            None
+        }
+    }
 }
 
 struct BlockProcessingContext {
@@ -707,7 +826,14 @@ async fn process_asset_hub_events(
     // Cache finalized block
     if config.cache_writer_enabled {
         let mut cache = onet.cache.get().await.map_err(CacheError::RedisPoolError)?;
-        cache_finalized_block(&mut cache, ChainKey::AH, ah_block_number).await?;
+        let author = fetch_para_block_author(
+            onet.asset_hub(),
+            SupportedParasRuntime::AssetHubPaseo,
+            ah_block_number,
+            ah_block_hash,
+        )
+        .await;
+        cache_finalized_block(&mut cache, ChainKey::AH, ah_block_number, author).await?;
     }
 
     Ok(())
@@ -752,7 +878,9 @@ async fn track_included_para_block(
                 records,
             )
             .await;
-            if let Err(e) = cache_para_finalized_block(onet, runtime, block_number).await {
+            if let Err(e) =
+                cache_para_finalized_block(onet, chain, runtime, block_number, block_hash).await
+            {
                 error!(
                     "Failed to cache {} finalized block {}: {:?}",
                     runtime, block_number, e
@@ -853,14 +981,17 @@ async fn try_track_para_block(
 /// Cache the parachain finalized block, the block included by the relay chain
 async fn cache_para_finalized_block(
     onet: &Onet,
+    chain: &ChainClient,
     runtime: SupportedParasRuntime,
     block_number: BlockNumber,
+    block_hash: H256,
 ) -> Result<(), OnetError> {
     if !CONFIG.cache_writer_enabled {
         return Ok(());
     }
     let mut cache = onet.cache.get().await.map_err(CacheError::RedisPoolError)?;
-    cache_finalized_block(&mut cache, para_chain_key(runtime), block_number).await?;
+    let author = fetch_para_block_author(chain, runtime, block_number, block_hash).await;
+    cache_finalized_block(&mut cache, para_chain_key(runtime), block_number, author).await?;
     Ok(())
 }
 
@@ -2818,21 +2949,24 @@ async fn get_authority_index(
     rpc: &LegacyRpcMethods<RpcConfigFor<PolkadotConfig>>,
     block_hash: Option<H256>,
 ) -> Result<Option<AuthorityIndex>, OnetError> {
-    if let Some(header) = rpc.chain_get_header(block_hash).await? {
-        let Digest { logs } = header.digest;
-        for digests in logs.iter() {
-            if let DigestItem::PreRuntime(_, data) = digests {
-                if let Ok(pre) = PreDigest::decode(&mut &data[..]) {
-                    match pre {
-                        PreDigest::Primary(e) => return Ok(Some(e.authority_index)),
-                        PreDigest::SecondaryPlain(e) => return Ok(Some(e.authority_index)),
-                        PreDigest::SecondaryVRF(e) => return Ok(Some(e.authority_index)),
-                    }
-                }
-            }
+    Ok(rpc
+        .chain_get_header(block_hash)
+        .await?
+        .and_then(|header| authority_index(&header.digest)))
+}
+
+/// Authority index of the author from the pre-runtime digest of a relay chain block header.
+fn authority_index(digest: &Digest) -> Option<AuthorityIndex> {
+    digest.logs.iter().find_map(|log| match log {
+        DigestItem::PreRuntime(_, data) => {
+            PreDigest::decode(&mut &data[..]).ok().map(|pre| match pre {
+                PreDigest::Primary(e) => e.authority_index,
+                PreDigest::SecondaryPlain(e) => e.authority_index,
+                PreDigest::SecondaryVRF(e) => e.authority_index,
+            })
         }
-    }
-    Ok(None)
+        _ => None,
+    })
 }
 
 /// Cache records at the start of each session

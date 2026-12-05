@@ -139,11 +139,12 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for WsSession {
                 // TODO handle all methods
                 match req.method {
                     Methods::GetBlock => {
+                        let author = with_author(&req.params);
                         for block_number_str in req.params.iter() {
                             if let Ok(block_number) = block_number_str.parse::<BlockNumber>() {
                                 self.server_addr.do_send(server::Get {
                                     id: self.id,
-                                    topic: Topic::Block(block_number),
+                                    topic: Topic::Block(block_number, author),
                                 })
                             }
                         }
@@ -391,7 +392,10 @@ fn block_topic(params: &[String]) -> Option<Topic> {
 /// Note: `previous_sessions` is not used by best blocks, it is kept so the params
 /// are the same as the finalized ones. If `chain_key` is not given, only the relay chain is followed.
 fn best_topic(params: &[String]) -> Topic {
-    Topic::BestBlock(params.get(2).and_then(|c| ChainKey::from_str(c).ok()))
+    Topic::BestBlock(
+        params.get(2).and_then(|c| ChainKey::from_str(c).ok()),
+        with_author(params),
+    )
 }
 
 /// Topic of the finalized blocks from the params `["finalized", previous_sessions, chain_key, "stats"]`.
@@ -408,7 +412,12 @@ fn finalized_topic(params: &[String]) -> Topic {
         .iter()
         .skip(1)
         .any(|p| p.eq_ignore_ascii_case("stats"));
-    Topic::FinalizedBlock(previous_sessions, chain_key, stats)
+    Topic::FinalizedBlock(previous_sessions, chain_key, stats, with_author(params))
+}
+
+/// Whether the authors of the blocks are requested, by the param `author`
+fn with_author(params: &[String]) -> bool {
+    params.iter().any(|p| p.eq_ignore_ascii_case("author"))
 }
 
 #[cfg(test)]
@@ -522,6 +531,22 @@ mod tests {
         assert_eq!(
             best_topic(&params(&["best", "0", "xx"])).to_string(),
             "best_block"
+        );
+    }
+
+    #[test]
+    fn authors_are_only_sent_if_requested() {
+        let topic = |p: &[&str]| block_topic(&params(p)).unwrap().to_string();
+        assert_eq!(topic(&["best", "0", "pp"]), "best_block:pp");
+        assert_eq!(
+            topic(&["best", "0", "pp", "author"]),
+            "best_block:pp:author"
+        );
+        assert_eq!(topic(&["best", "author"]), "best_block:author");
+        assert_eq!(topic(&["best", "0", "pp", "other"]), "best_block:pp");
+        assert_eq!(
+            topic(&["finalized", "0", "ah", "stats", "author"]),
+            "finalized_block:0:ah:stats:author"
         );
     }
 

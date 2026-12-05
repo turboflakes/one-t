@@ -277,12 +277,41 @@ async fn cache_para_summary_data(
     Ok(())
 }
 
+/// Cache the address of the author of a block
+pub async fn cache_block_author(
+    cache: &mut Connection,
+    chain_key: ChainKey,
+    block_number: BlockNumber,
+    author: String,
+) -> Result<(), CacheError> {
+    redis::cmd("SET")
+        .arg(CacheKey::BlockAuthor(chain_key, block_number))
+        .arg(author)
+        .arg("EX")
+        .arg(CONFIG.cache_writer_prunning)
+        .query_async::<()>(cache)
+        .await
+        .map_err(CacheError::RedisCMDError)?;
+
+    Ok(())
+}
+
 pub async fn cache_best_block(
     cache: &mut Connection,
     chain_key: ChainKey,
     block_number: BlockNumber,
+    author: Option<String>,
 ) -> Result<(), CacheError> {
-    redis::cmd("SET")
+    let mut pipe = redis::pipe();
+    pipe.atomic();
+    if let Some(author) = author {
+        pipe.cmd("SET")
+            .arg(CacheKey::BlockAuthor(chain_key.clone(), block_number))
+            .arg(author)
+            .arg("EX")
+            .arg(CONFIG.cache_writer_prunning);
+    }
+    pipe.cmd("SET")
         .arg(CacheKey::BestBlock(chain_key))
         .arg(block_number.to_string())
         .query_async::<()>(cache)
@@ -296,8 +325,18 @@ pub async fn cache_finalized_block(
     cache: &mut Connection,
     chain_key: ChainKey,
     block_number: BlockNumber,
+    author: Option<String>,
 ) -> Result<(), CacheError> {
-    redis::cmd("SET")
+    let mut pipe = redis::pipe();
+    pipe.atomic();
+    if let Some(author) = author {
+        pipe.cmd("SET")
+            .arg(CacheKey::BlockAuthor(chain_key.clone(), block_number))
+            .arg(author)
+            .arg("EX")
+            .arg(CONFIG.cache_writer_prunning);
+    }
+    pipe.cmd("SET")
         .arg(CacheKey::FinalizedBlock(chain_key))
         .arg(block_number.to_string())
         .query_async::<()>(cache)
