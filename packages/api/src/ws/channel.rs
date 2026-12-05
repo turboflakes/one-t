@@ -90,6 +90,38 @@ fn author_suffix(author: bool) -> &'static str {
     }
 }
 
+/// Key of the cursor of the finalized blocks of a chain sent to a client
+fn finalized_pushed_key(chain_key: &ChainKey, stats: bool, author: bool) -> String {
+    let stats = if stats { ":stats" } else { "" };
+    let cache_key = CacheKey::FinalizedBlock(chain_key.clone());
+    format!("{}{}{}", cache_key, stats, author_suffix(author))
+}
+
+/// Key of the cursor of the best blocks of a chain sent to a client
+fn best_pushed_key(chain_key: &ChainKey, author: bool) -> String {
+    let cache_key = CacheKey::BestBlock(chain_key.clone());
+    format!("{}{}", cache_key, author_suffix(author))
+}
+
+impl Topic {
+    /// Keys of the cursors of the blocks sent to the clients of the topic
+    fn block_pushed_keys(&self) -> Vec<String> {
+        match self {
+            Self::FinalizedBlock(_, chain_key, stats, author) => {
+                let chain_key = chain_key.clone().unwrap_or(ChainKey::RC);
+                // Note: the relay chain blocks have a single cursor, with or without stats
+                let stats = *stats && chain_key != ChainKey::RC;
+                vec![finalized_pushed_key(&chain_key, stats, *author)]
+            }
+            Self::BestBlock(chain_key, author) => {
+                let chain_key = chain_key.clone().unwrap_or(ChainKey::RC);
+                vec![best_pushed_key(&chain_key, *author)]
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
 impl std::fmt::Display for Topic {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -358,9 +390,8 @@ impl Channel {
         act: &Channel,
     ) -> Result<(), ApiError> {
         let chain_key = ChainKey::RC;
-        let cache_key = CacheKey::FinalizedBlock(chain_key.clone());
         // Note: with and without authors are different subscriptions, so each has its own cursor
-        let relay_pushed_key = format!("{}{}", cache_key, author_suffix(with_author));
+        let relay_pushed_key = finalized_pushed_key(&chain_key, false, with_author);
         if let Ok(finalized_block_number) = redis::cmd("GET")
             .arg(CacheKey::FinalizedBlock(chain_key.clone()))
             .query_async::<BlockNumber>(conn)
@@ -522,13 +553,8 @@ impl Channel {
         with_author: bool,
         act: &Channel,
     ) -> Result<(), ApiError> {
-        let cache_key = CacheKey::FinalizedBlock(chain_key.clone());
         // Note: with and without stats are different subscriptions, so each has its own cursor
-        let pushed_key = match with_stats {
-            true => format!("{}:stats", cache_key),
-            false => cache_key.to_string(),
-        };
-        let pushed_key = format!("{}{}", pushed_key, author_suffix(with_author));
+        let pushed_key = finalized_pushed_key(&chain_key, with_stats, with_author);
         if let Ok(Some(block_number)) = redis::cmd("GET")
             .arg(CacheKey::FinalizedBlock(chain_key.clone()))
             .query_async::<Option<BlockNumber>>(conn)
@@ -609,8 +635,7 @@ impl Channel {
             if !follows {
                 continue;
             }
-            let cache_key = CacheKey::BestBlock(chain_key.clone());
-            let pushed_key = format!("{}{}", cache_key, author_suffix(with_author));
+            let pushed_key = best_pushed_key(&chain_key, with_author);
             if let Ok(Some(block_number)) = redis::cmd("GET")
                 .arg(CacheKey::BestBlock(chain_key.clone()))
                 .query_async::<Option<BlockNumber>>(conn)
@@ -1485,26 +1510,50 @@ impl Handler<Unsubscribe> for Channel {
         }
         if removed {
             info!("session {} unsubscribed from channel {}", id, self.topic);
-            // delete unsubscribed clientes from cache
-            if let Topic::FinalizedBlock(..) = self.topic {
+            // delete the cursors of the client, so a new subscription starts from the latest block
+            let pushed_keys = self.topic.block_pushed_keys();
+            if !pushed_keys.is_empty() {
                 let cache = self.cache.clone();
                 let future = async move {
                     if let Ok(mut conn) = get_conn(&cache).await {
-                        if let Err(e) = redis::cmd("DEL")
-                            .arg(CacheKey::PushedBlockByClientId(id))
-                            .query_async::<u8>(&mut conn as &mut Connection)
-                            .await
-                        {
-                            warn!(
-                                "DEL cache key {} failed with error: {:?}",
-                                CacheKey::PushedBlockByClientId(id),
-                                e
-                            );
+                        for key in pushed_keys {
+                            let cache_key = CacheKey::PushedBlockByClientIdV2(key, id);
+                            if let Err(e) = redis::cmd("DEL")
+                                .arg(cache_key.clone())
+                                .query_async::<u8>(&mut conn as &mut Connection)
+                                .await
+                            {
+                                warn!("DEL cache key {} failed with error: {:?}", cache_key, e);
+                            }
                         }
                     }
                 };
                 ctx.spawn(future.into_actor(self));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn block_topics_have_the_cursors_to_delete() {
+        let keys = |topic: Topic| topic.block_pushed_keys();
+        assert_eq!(keys(Topic::BestBlock(None, false)), ["rc:best"]);
+        assert_eq!(
+            keys(Topic::BestBlock(Some(ChainKey::AH), true)),
+            ["ah:best:author"]
+        );
+        assert_eq!(
+            keys(Topic::FinalizedBlock(1, None, true, false)),
+            ["rc:finalized"]
+        );
+        assert_eq!(
+            keys(Topic::FinalizedBlock(0, Some(ChainKey::AH), true, true)),
+            ["ah:finalized:stats:author"]
+        );
+        assert!(keys(Topic::Block(1, false)).is_empty());
     }
 }
