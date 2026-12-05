@@ -46,6 +46,9 @@ pub struct Params {
     // Note: `show_stats` is deprecated, use `stats`
     #[serde(default, alias = "show_stats")]
     stats: bool,
+    // author indicates whether the author of the block should be retrieved or not, default false
+    #[serde(default)]
+    author: bool,
     #[serde(default)]
     chain_key: ChainKey,
 }
@@ -116,6 +119,10 @@ pub async fn get_blocks(
                 let mut block_data = CacheMap::new();
                 block_data.insert(String::from("block_number"), block_number.to_string());
                 block_data.insert(String::from("is_finalized"), (true).to_string());
+                if params.author {
+                    add_block_author(&mut conn, &ChainKey::RC, *block_number, &mut block_data)
+                        .await;
+                }
 
                 if params.stats {
                     if let Ok(stats) = redis::cmd("GET")
@@ -139,6 +146,26 @@ pub async fn get_blocks(
     Err(ApiError::NotFound(msg))
 }
 
+/// Add the author of the block to its data, if known
+pub async fn add_block_author(
+    conn: &mut Connection,
+    chain_key: &ChainKey,
+    block_number: BlockNumber,
+    data: &mut CacheMap,
+) {
+    match redis::cmd("GET")
+        .arg(CacheKey::BlockAuthor(chain_key.clone(), block_number))
+        .query_async::<Option<String>>(conn)
+        .await
+    {
+        Ok(Some(author)) => {
+            data.insert(String::from("author"), author);
+        }
+        Ok(None) => {}
+        Err(e) => warn!("Author of {chain_key} block {block_number} not available: {e:?}"),
+    }
+}
+
 /// Get finalized block
 pub async fn get_finalized_block(
     params: Query<Params>,
@@ -157,6 +184,9 @@ pub async fn get_finalized_block(
         data.insert(String::from("chain_key"), chain_key.to_string());
         data.insert(String::from("block_number"), block_number.to_string());
         data.insert(String::from("is_finalized"), (true).to_string());
+        if params.author {
+            add_block_author(&mut conn, &chain_key, block_number, &mut data).await;
+        }
 
         if params.stats {
             let stats = if chain_key == ChainKey::RC {
@@ -199,6 +229,9 @@ pub async fn get_best_block(
         data.insert(String::from("chain_key"), chain_key.to_string());
         data.insert(String::from(r"block_number"), block_number.to_string());
         data.insert(String::from("is_finalized"), (false).to_string());
+        if params.author {
+            add_block_author(&mut conn, &chain_key, block_number, &mut data).await;
+        }
         return respond_json(data.into());
     }
 
@@ -210,6 +243,7 @@ pub async fn get_best_block(
 /// Get block by block_number
 pub async fn get_block_by_number(
     block_number: Path<BlockNumber>,
+    params: Query<Params>,
     cache: Data<RedisPool>,
 ) -> Result<Json<BlockResult>, ApiError> {
     let mut conn = get_conn(&cache).await?;
@@ -222,6 +256,9 @@ pub async fn get_block_by_number(
         let mut data = CacheMap::new();
         data.insert(String::from("block_number"), block_number.to_string());
         data.insert(String::from("is_finalized"), (true).to_string());
+        if params.author {
+            add_block_author(&mut conn, &ChainKey::RC, *block_number, &mut data).await;
+        }
         data.insert(String::from("stats"), stats);
         return respond_json(data.into());
     }

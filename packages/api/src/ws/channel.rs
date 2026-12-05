@@ -21,6 +21,7 @@
 
 use crate::error::ApiError;
 use crate::{
+    handlers::blocks::add_block_author,
     handlers::blocks::get_collation_stats_by_chain,
     handlers::collators::{
         attach_collation_live, find_collator, get_collators_result, get_live_slot, get_para_id,
@@ -58,12 +59,14 @@ const SLOW_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Eq, Hash, PartialEq, Debug)]
 pub enum Topic {
-    // number of previous sessions, optionally the only chain to follow (the relay chain if none) and
-    // whether the collation stats of asset hub and people are sent with their blocks
-    FinalizedBlock(u8, Option<ChainKey>, bool),
-    // optionally the only chain to follow, the relay chain if none
-    BestBlock(Option<ChainKey>),
-    Block(BlockNumber),
+    // number of previous sessions, optionally the only chain to follow (the relay chain if none),
+    // whether the collation stats of asset hub and people are sent with their blocks and whether the
+    // authors of the blocks are sent
+    FinalizedBlock(u8, Option<ChainKey>, bool, bool),
+    // optionally the only chain to follow (the relay chain if none) and whether the authors are sent
+    BestBlock(Option<ChainKey>, bool),
+    // block number and whether its author is sent
+    Block(BlockNumber, bool),
     // optionally the parachain of the sessions, the relay chain if none
     NewSession(Option<ChainKey>),
     // current session, pushed at every new finalized block
@@ -79,10 +82,50 @@ pub enum Topic {
     Collator(ChainKey, SS58),
 }
 
+/// Suffix of the topics, and of the cursors of their clients, that send the authors of the blocks
+fn author_suffix(author: bool) -> &'static str {
+    match author {
+        true => ":author",
+        false => "",
+    }
+}
+
+/// Key of the cursor of the finalized blocks of a chain sent to a client
+fn finalized_pushed_key(chain_key: &ChainKey, stats: bool, author: bool) -> String {
+    let stats = if stats { ":stats" } else { "" };
+    let cache_key = CacheKey::FinalizedBlock(chain_key.clone());
+    format!("{}{}{}", cache_key, stats, author_suffix(author))
+}
+
+/// Key of the cursor of the best blocks of a chain sent to a client
+fn best_pushed_key(chain_key: &ChainKey, author: bool) -> String {
+    let cache_key = CacheKey::BestBlock(chain_key.clone());
+    format!("{}{}", cache_key, author_suffix(author))
+}
+
+impl Topic {
+    /// Keys of the cursors of the blocks sent to the clients of the topic
+    fn block_pushed_keys(&self) -> Vec<String> {
+        match self {
+            Self::FinalizedBlock(_, chain_key, stats, author) => {
+                let chain_key = chain_key.clone().unwrap_or(ChainKey::RC);
+                // Note: the relay chain blocks have a single cursor, with or without stats
+                let stats = *stats && chain_key != ChainKey::RC;
+                vec![finalized_pushed_key(&chain_key, stats, *author)]
+            }
+            Self::BestBlock(chain_key, author) => {
+                let chain_key = chain_key.clone().unwrap_or(ChainKey::RC);
+                vec![best_pushed_key(&chain_key, *author)]
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
 impl std::fmt::Display for Topic {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::FinalizedBlock(previous_sessions, chain_key, stats) => {
+            Self::FinalizedBlock(previous_sessions, chain_key, stats, author) => {
                 write!(f, "finalized_block:{}", previous_sessions)?;
                 if let Some(chain_key) = chain_key {
                     write!(f, ":{}", chain_key)?;
@@ -90,11 +133,18 @@ impl std::fmt::Display for Topic {
                 if *stats {
                     write!(f, ":stats")?;
                 }
-                Ok(())
+                write!(f, "{}", author_suffix(*author))
             }
-            Self::BestBlock(None) => write!(f, "best_block"),
-            Self::BestBlock(Some(chain_key)) => write!(f, "best_block:{}", chain_key),
-            Self::Block(block_number) => write!(f, "block:{}", block_number),
+            Self::BestBlock(chain_key, author) => {
+                write!(f, "best_block")?;
+                if let Some(chain_key) = chain_key {
+                    write!(f, ":{}", chain_key)?;
+                }
+                write!(f, "{}", author_suffix(*author))
+            }
+            Self::Block(block_number, author) => {
+                write!(f, "block:{}{}", block_number, author_suffix(*author))
+            }
             Self::NewSession(None) => write!(f, "new_session"),
             Self::NewSession(Some(chain_key)) => write!(f, "new_session:{}", chain_key),
             Self::CurrentSession(None) => write!(f, "current_session"),
@@ -223,7 +273,7 @@ impl Channel {
         let mut conn = get_conn(cache).await?;
 
         match &topic {
-            Topic::FinalizedBlock(number_previous_sessions, chain_key, stats) => {
+            Topic::FinalizedBlock(number_previous_sessions, chain_key, stats, author) => {
                 Self::handle_finalized_blocks(
                     &mut conn,
                     &config,
@@ -231,12 +281,21 @@ impl Channel {
                     *number_previous_sessions,
                     chain_key.as_ref(),
                     *stats,
+                    *author,
                     act,
                 )
                 .await?
             }
-            Topic::BestBlock(only_chain_key) => {
-                Self::handle_best_blocks(&mut conn, &config, client_id, only_chain_key, act).await?
+            Topic::BestBlock(only_chain_key, author) => {
+                Self::handle_best_blocks(
+                    &mut conn,
+                    &config,
+                    client_id,
+                    only_chain_key,
+                    *author,
+                    act,
+                )
+                .await?
             }
             Topic::NewSession(None) => Self::handle_new_session(&mut conn, act).await?,
             Topic::NewSession(Some(chain_key)) => {
@@ -273,6 +332,7 @@ impl Channel {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn handle_finalized_blocks(
         conn: &mut Connection,
         config: &Config,
@@ -280,6 +340,7 @@ impl Channel {
         number_previous_sessions: u8,
         only_chain_key: Option<&ChainKey>,
         with_stats: bool,
+        with_author: bool,
         act: &Channel,
     ) -> Result<(), ApiError> {
         // Note: only the relay chain is followed unless a chain is given, so the parachains are explicitly subscribed
@@ -295,6 +356,7 @@ impl Channel {
                 config,
                 client_id,
                 number_previous_sessions,
+                with_author,
                 act,
             )
             .await?;
@@ -304,7 +366,13 @@ impl Channel {
         for chain_key in [ChainKey::AH, ChainKey::PEOPLE, ChainKey::BULLETIN] {
             if follows(&chain_key) {
                 Self::process_parachain_finalized_blocks(
-                    conn, config, client_id, chain_key, with_stats, act,
+                    conn,
+                    config,
+                    client_id,
+                    chain_key,
+                    with_stats,
+                    with_author,
+                    act,
                 )
                 .await?;
             }
@@ -318,10 +386,12 @@ impl Channel {
         config: &Config,
         client_id: ClientId,
         number_previous_sessions: u8,
+        with_author: bool,
         act: &Channel,
     ) -> Result<(), ApiError> {
         let chain_key = ChainKey::RC;
-        let cache_key = CacheKey::FinalizedBlock(chain_key.clone());
+        // Note: with and without authors are different subscriptions, so each has its own cursor
+        let relay_pushed_key = finalized_pushed_key(&chain_key, false, with_author);
         if let Ok(finalized_block_number) = redis::cmd("GET")
             .arg(CacheKey::FinalizedBlock(chain_key.clone()))
             .query_async::<BlockNumber>(conn)
@@ -329,7 +399,7 @@ impl Channel {
         {
             if let Ok(Some(pushed_block_number)) = redis::cmd("GET")
                 .arg(CacheKey::PushedBlockByClientIdV2(
-                    cache_key.to_string(),
+                    relay_pushed_key.clone(),
                     client_id,
                 ))
                 .query_async::<Option<BlockNumber>>(conn)
@@ -357,6 +427,15 @@ impl Channel {
                                 block_data
                                     .insert(String::from("block_number"), block_number.to_string());
                                 block_data.insert(String::from("is_finalized"), (true).to_string());
+                                if with_author {
+                                    add_block_author(
+                                        conn,
+                                        &chain_key,
+                                        block_number,
+                                        &mut block_data,
+                                    )
+                                    .await;
+                                }
                                 block_data.insert(String::from("stats"), serialized_data);
 
                                 //
@@ -383,6 +462,15 @@ impl Channel {
                                 previous_session_block_number.to_string(),
                             );
                             block_data.insert(String::from("is_finalized"), (true).to_string());
+                            if with_author {
+                                add_block_author(
+                                    conn,
+                                    &chain_key,
+                                    previous_session_block_number,
+                                    &mut block_data,
+                                )
+                                .await;
+                            }
                             block_data.insert(String::from("stats"), serialized_data);
                             data.push(block_data.into());
                         }
@@ -397,11 +485,11 @@ impl Channel {
                     }
 
                     // cache latest pushed block
-                    if let Err(e) = cache_latest_pushed_block_v2(
+                    if let Err(e) = cache_latest_pushed_block_by_key(
                         conn,
                         config,
                         &client_id,
-                        cache_key.clone(),
+                        relay_pushed_key.clone(),
                         finalized_block_number,
                     )
                     .await
@@ -424,6 +512,10 @@ impl Channel {
                         finalized_block_number.to_string(),
                     );
                     block_data.insert(String::from("is_finalized"), (true).to_string());
+                    if with_author {
+                        add_block_author(conn, &chain_key, finalized_block_number, &mut block_data)
+                            .await;
+                    }
                     block_data.insert(String::from("stats"), serialized_data);
 
                     let resp = WsResponseMessage {
@@ -434,11 +526,11 @@ impl Channel {
                     act.publish_message(&serialized, 0);
 
                     // cache latest pushed block
-                    if let Err(e) = cache_latest_pushed_block_v2(
+                    if let Err(e) = cache_latest_pushed_block_by_key(
                         conn,
                         config,
                         &client_id,
-                        cache_key.clone(),
+                        relay_pushed_key.clone(),
                         finalized_block_number,
                     )
                     .await
@@ -451,20 +543,18 @@ impl Channel {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn process_parachain_finalized_blocks(
         conn: &mut Connection,
         config: &Config,
         client_id: ClientId,
         chain_key: ChainKey,
         with_stats: bool,
+        with_author: bool,
         act: &Channel,
     ) -> Result<(), ApiError> {
-        let cache_key = CacheKey::FinalizedBlock(chain_key.clone());
         // Note: with and without stats are different subscriptions, so each has its own cursor
-        let pushed_key = match with_stats {
-            true => format!("{}:stats", cache_key),
-            false => cache_key.to_string(),
-        };
+        let pushed_key = finalized_pushed_key(&chain_key, with_stats, with_author);
         if let Ok(Some(block_number)) = redis::cmd("GET")
             .arg(CacheKey::FinalizedBlock(chain_key.clone()))
             .query_async::<Option<BlockNumber>>(conn)
@@ -484,6 +574,9 @@ impl Channel {
                     block_data.insert(String::from("chain_key"), chain_key.to_string());
                     block_data.insert(String::from("block_number"), block_number.to_string());
                     block_data.insert(String::from("is_finalized"), (true).to_string());
+                    if with_author {
+                        add_block_author(conn, &chain_key, block_number, &mut block_data).await;
+                    }
                     // collation stats of the current parachain session
                     if with_stats {
                         match get_collation_stats_by_chain(conn, &chain_key).await {
@@ -525,6 +618,7 @@ impl Channel {
         config: &Config,
         client_id: ClientId,
         only_chain_key: &Option<ChainKey>,
+        with_author: bool,
         act: &Channel,
     ) -> Result<(), ApiError> {
         for chain_key in [
@@ -541,7 +635,7 @@ impl Channel {
             if !follows {
                 continue;
             }
-            let cache_key = CacheKey::BestBlock(chain_key.clone());
+            let pushed_key = best_pushed_key(&chain_key, with_author);
             if let Ok(Some(block_number)) = redis::cmd("GET")
                 .arg(CacheKey::BestBlock(chain_key.clone()))
                 .query_async::<Option<BlockNumber>>(conn)
@@ -549,7 +643,7 @@ impl Channel {
             {
                 if let Ok(pushed_block_number) = redis::cmd("GET")
                     .arg(CacheKey::PushedBlockByClientIdV2(
-                        cache_key.to_string(),
+                        pushed_key.clone(),
                         client_id,
                     ))
                     .query_async::<Option<BlockNumber>>(conn)
@@ -561,6 +655,9 @@ impl Channel {
                         block_data.insert(String::from("chain_key"), chain_key.to_string());
                         block_data.insert(String::from("block_number"), block_number.to_string());
                         block_data.insert(String::from("is_finalized"), "false".to_string());
+                        if with_author {
+                            add_block_author(conn, &chain_key, block_number, &mut block_data).await;
+                        }
 
                         let resp = WsResponseMessage {
                             r#type: String::from("block"),
@@ -570,11 +667,11 @@ impl Channel {
                         act.publish_message(&serialized, 0);
 
                         // cache latest pushed block
-                        if let Err(e) = cache_latest_pushed_block_v2(
+                        if let Err(e) = cache_latest_pushed_block_by_key(
                             conn,
                             config,
                             &client_id,
-                            cache_key.clone(),
+                            pushed_key.clone(),
                             block_number,
                         )
                         .await
@@ -1299,8 +1396,8 @@ impl Handler<Get> for Channel {
         self.sessions.entry(id).or_insert(addr);
 
         // TODO handle all topics here
-        if let Topic::Block(block_number) = &topic {
-            let block_number = *block_number;
+        if let Topic::Block(block_number, with_author) = &topic {
+            let (block_number, with_author) = (*block_number, *with_author);
             let cache = self.cache.clone();
             let future = async move {
                 if let Ok(mut conn) = get_conn(&cache).await {
@@ -1312,6 +1409,15 @@ impl Handler<Get> for Channel {
                         let mut block_data = CacheMap::new();
                         block_data.insert(String::from("block_number"), block_number.to_string());
                         block_data.insert(String::from("is_finalized"), (true).to_string());
+                        if with_author {
+                            add_block_author(
+                                &mut conn,
+                                &ChainKey::RC,
+                                block_number,
+                                &mut block_data,
+                            )
+                            .await;
+                        }
                         block_data.insert(String::from("stats"), serialized_data);
 
                         let resp = WsResponseMessage {
@@ -1404,26 +1510,50 @@ impl Handler<Unsubscribe> for Channel {
         }
         if removed {
             info!("session {} unsubscribed from channel {}", id, self.topic);
-            // delete unsubscribed clientes from cache
-            if let Topic::FinalizedBlock(..) = self.topic {
+            // delete the cursors of the client, so a new subscription starts from the latest block
+            let pushed_keys = self.topic.block_pushed_keys();
+            if !pushed_keys.is_empty() {
                 let cache = self.cache.clone();
                 let future = async move {
                     if let Ok(mut conn) = get_conn(&cache).await {
-                        if let Err(e) = redis::cmd("DEL")
-                            .arg(CacheKey::PushedBlockByClientId(id))
-                            .query_async::<u8>(&mut conn as &mut Connection)
-                            .await
-                        {
-                            warn!(
-                                "DEL cache key {} failed with error: {:?}",
-                                CacheKey::PushedBlockByClientId(id),
-                                e
-                            );
+                        for key in pushed_keys {
+                            let cache_key = CacheKey::PushedBlockByClientIdV2(key, id);
+                            if let Err(e) = redis::cmd("DEL")
+                                .arg(cache_key.clone())
+                                .query_async::<u8>(&mut conn as &mut Connection)
+                                .await
+                            {
+                                warn!("DEL cache key {} failed with error: {:?}", cache_key, e);
+                            }
                         }
                     }
                 };
                 ctx.spawn(future.into_actor(self));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn block_topics_have_the_cursors_to_delete() {
+        let keys = |topic: Topic| topic.block_pushed_keys();
+        assert_eq!(keys(Topic::BestBlock(None, false)), ["rc:best"]);
+        assert_eq!(
+            keys(Topic::BestBlock(Some(ChainKey::AH), true)),
+            ["ah:best:author"]
+        );
+        assert_eq!(
+            keys(Topic::FinalizedBlock(1, None, true, false)),
+            ["rc:finalized"]
+        );
+        assert_eq!(
+            keys(Topic::FinalizedBlock(0, Some(ChainKey::AH), true, true)),
+            ["ah:finalized:stats:author"]
+        );
+        assert!(keys(Topic::Block(1, false)).is_empty());
     }
 }

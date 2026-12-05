@@ -371,7 +371,7 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            let topic = Topic::BestBlock(None);
+            let topic = Topic::BestBlock(None, false);
             let pause = || actix::clock::sleep(std::time::Duration::from_millis(100));
 
             // not subscribed to a channel that does not exist

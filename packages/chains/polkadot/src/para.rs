@@ -59,6 +59,24 @@ fn describe(collators: &[(AccountId32, CollatorKind)]) -> String {
         .join(" ")
 }
 
+/// Author of a parachain block, the collator that owns its aura slot.
+/// Note: the header only has the slot, the account is read from the collators of the session.
+pub async fn fetch_block_author(
+    chain: &ChainClient,
+    runtime: SupportedParasRuntime,
+    parent_hash: H256,
+    slot: SlotIndex,
+) -> Result<Option<AccountId32>, OnetError> {
+    if !is_supported(runtime) {
+        return Ok(None);
+    }
+    // Note: the collators are read at the parent block, as the new ones of a session only apply
+    // from the block after the one where the session changes
+    let at = chain.client.at_block(parent_hash).await?;
+    let collators = fetch_collators(runtime, &at).await?;
+    Ok((!collators.is_empty()).then(|| collators[(slot % collators.len() as u64) as usize].0))
+}
+
 /// Follow every parachain block from the last processed one up to the given head.
 /// Blocks are processed oldest first.
 #[allow(clippy::too_many_arguments)]
@@ -394,19 +412,21 @@ async fn fetch_relay_parent_number(
     Ok(number as u32)
 }
 
-/// Aura slot from the pre-runtime digest of the block header.
+/// Aura slot from the pre-runtime digest of a block header.
+pub fn aura_slot(digest: &Digest) -> Option<SlotIndex> {
+    digest.logs.iter().find_map(|log| match log {
+        DigestItem::PreRuntime([b'a', b'u', b'r', b'a'], data) => data
+            .get(..8)
+            .and_then(|bytes| std::convert::TryInto::try_into(bytes).ok())
+            .map(u64::from_le_bytes),
+        _ => None,
+    })
+}
+
+/// Fetch the aura slot of a block.
 async fn fetch_aura_slot(rpc: &ParaRpc, hash: H256) -> Result<Option<SlotIndex>, OnetError> {
-    if let Some(header) = rpc.chain_get_header(Some(hash)).await? {
-        let Digest { logs } = header.digest;
-        for digest in logs.iter() {
-            if let DigestItem::PreRuntime(engine, data) = digest {
-                if engine == b"aura" && data.len() >= 8 {
-                    let mut bytes = [0u8; 8];
-                    bytes.copy_from_slice(&data[..8]);
-                    return Ok(Some(u64::from_le_bytes(bytes)));
-                }
-            }
-        }
-    }
-    Ok(None)
+    Ok(rpc
+        .chain_get_header(Some(hash))
+        .await?
+        .and_then(|header| aura_slot(&header.digest)))
 }

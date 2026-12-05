@@ -21,7 +21,7 @@
 
 use onet_pools::PoolId;
 use onet_prediction::{NominatorStatus, TargetValidators};
-use onet_records::{AuthorityIndex, EpochIndex, EraIndex};
+use onet_records::{AuthorityIndex, BlockNumber, EpochIndex, EraIndex};
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 use subxt::utils::{AccountId32, H256};
@@ -167,6 +167,7 @@ pub enum CacheKey {
     Network,
     FinalizedBlock(ChainKey),
     BestBlock(ChainKey),
+    BlockAuthor(ChainKey, BlockNumber),
     // TODO: Deprecate PushedBlockByClientId after RC -> AH migration
     PushedBlockByClientId(usize),
     PushedBlockByClientIdV2(String, usize),
@@ -239,6 +240,7 @@ impl std::fmt::Display for CacheKey {
         match self {
             Self::Network => write!(f, "network"),
             Self::BestBlock(chain) => write!(f, "{}:best", chain),
+            Self::BlockAuthor(chain, block) => write!(f, "{}:author:{}", chain, block),
             Self::FinalizedBlock(chain) => write!(f, "{}:finalized", chain),
             Self::PushedBlockByClientId(client_id) => {
                 write!(f, "pushed:{}", client_id)

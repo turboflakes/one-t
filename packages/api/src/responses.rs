@@ -131,6 +131,9 @@ pub struct BlockResult {
     // is_finalized
     #[serde(skip_serializing_if = "default")]
     is_finalized: bool,
+    // stash of the validator, or account of the collator, that authored the block
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    author: Option<String>,
     // stats depend on the chain_key: network session stats for rc, collation session stats for ah and pp
     #[serde(default, skip_serializing_if = "BlockStats::is_empty")]
     stats: BlockStats,
@@ -180,6 +183,7 @@ impl From<CacheMap> for BlockResult {
                 .unwrap_or(&zero)
                 .parse::<bool>()
                 .unwrap_or_default(),
+            author: data.get("author").cloned(),
             stats,
         }
     }
