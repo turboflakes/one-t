@@ -114,8 +114,42 @@ enum Report {
 
 type Sessions = Vec<EpochIndex>;
 
-// NOTE: the tuple has a subset, 7 counters plus the final score like: (subset, para_epochs, para_points, explicit_votes, implicit_votes, missed_votes, bitfields_availability, bitfields_unavailability, score)
-type ValidatorScoreAggregator = (Subset, u32, u32, u32, u32, u32, u64, u64, u32);
+/// Counters of a validator over the sessions of the performance score.
+/// Note: the sums are weighted, the newest sessions weight more, see `session_weight`.
+#[derive(Debug, Clone, Default)]
+struct ValidatorScoreAggregator {
+    subset: Subset,
+    // para sessions and votes in them
+    para_epochs: u32,
+    votes: u32,
+    // sum of the weights of the para sessions
+    weights: f64,
+    // weighted sums of the para sessions
+    mvr: f64,
+    bur: f64,
+    para_points: f64,
+    score: u32,
+}
+
+impl ValidatorScoreAggregator {
+    /// Only validators that voted as para validators are scored
+    fn is_scored(&self) -> bool {
+        self.para_epochs >= 1 && self.votes > 0
+    }
+
+    fn mvr(&self) -> f64 {
+        self.mvr / self.weights
+    }
+
+    // bitfields availability ratio
+    fn bar(&self) -> f64 {
+        1.0 - self.bur / self.weights
+    }
+
+    fn avg_para_points(&self) -> f64 {
+        self.para_points / self.weights
+    }
+}
 
 #[derive(Debug, Deserialize, Clone, PartialEq)]
 pub struct Params {
@@ -843,21 +877,7 @@ async fn get_validators_by_params(
 
     // ******************
     //
-    // validators by performance ranking
-    //
-    // Calculate a score based on the formula
-    // SCORE_1 = (1-MVR)*0.50 + BAR * 0.25 + ((AVG_PV_POINTS - MIN_AVG_PV_POINTS)/(MAX_AVG_PV_POINTS-MIN_AVG_PV_POINTS))*0.18 + (PV_SESSIONS/TOTAL_SESSIONS)*0.07
-    //
-    // Validators that also collated, with at least `minimum_collation_expected_blocks` (config) expected blocks
-    // over the sessions, get part of the score from their collation, weighted by the points shares:
-    // SCORE_2 = SCORE_1 * (1-W) + (1-MCR) * W
-    // where MCR is the missed collation ratio of each parachain, 1 - (PRODUCED_BLOCKS/EXPECTED_BLOCKS)
-    // summed over the sessions, averaged by the shares of the parachains, and W is the average over
-    // the sessions of the share of the parachains collated, see `PointsShares::collation_weight`.
-    // Validators without collation keep SCORE_1.
-    //
-    // collators_only=true keeps only the validators drawn as collators of a parachain (is_collator).
-    //
+    // validators by performance ranking, see `rank_by_performance`
     //
     if params.from != 0 && params.from < params.to && params.ranking == Ranking::Performance {
         // Check if query is already cached
@@ -874,18 +894,8 @@ async fn get_validators_by_params(
                 ..Default::default()
             });
         } else {
-            //
-            // NOTE: the score is based on 7 key values, which will be aggregated in the following map tupple.
-            // NOTE: the tuple has a subset, 7 counters plus the final score like: (subset, para_epochs, para_points, explicit_votes, implicit_votes, missed_votes, bitfields_availability, bitfields_unavailability, score)
-            //
-            let mut aggregator: BTreeMap<String, ValidatorScoreAggregator> = BTreeMap::new();
-            let mut validators: BTreeMap<String, ValidatorResult> = BTreeMap::new();
-            // collation of each validator over the sessions
-            let mut collation: BTreeMap<String, CollationAggregator> = BTreeMap::new();
-            let shares = points_shares();
-            // validators drawn as collators in any of the sessions
-            let mut collators: BTreeSet<String> = BTreeSet::new();
-            let mut total_epochs: u32 = 0;
+            // sessions requested, oldest first
+            let mut sessions: Vec<SessionValidators> = Vec::new();
             let mut i = Some(start_session);
             while let Some(session_index) = i {
                 if session_index > end_session {
@@ -897,6 +907,7 @@ async fn get_validators_by_params(
                         .await
                         .map_err(CacheError::RedisCMDError)?;
 
+                    let mut session = SessionValidators::new();
                     for key in authority_keys.iter() {
                         let val = get_validator_by_authority_key(
                             (*key).clone().into(),
@@ -908,120 +919,27 @@ async fn get_validators_by_params(
                             cache.clone(),
                         )
                         .await?;
-                        add_session_to_score(&mut aggregator, &val);
-                        if val.is_collator {
-                            collators.insert(val.address.clone());
-                        }
                         let session_collation = get_session_collation(
                             &mut conn,
                             &(*key).clone().into(),
                             &val.collation_summary,
                         )
                         .await?;
-                        collation.entry(val.address.clone()).or_default().add(
-                            &val.collation_summary,
-                            &session_collation,
-                            &shares,
-                        );
-                        validators.insert(val.address.clone(), val);
+                        session.push((val, session_collation));
                     }
-                    total_epochs += 1;
+                    sessions.push(session);
                     i = Some(session_index + 1);
                 }
             }
 
-            // Convert map to vec to be easily sortable and truncated
-            let mut aggregator_vec = Vec::from_iter(aggregator);
-
-            // Normalize avg_para_points
-            let avg_para_points: Vec<u32> = aggregator_vec
-                .iter()
-                .filter(|(_, (_, para_epochs, _, ev, iv, mv, _, _, _))| {
-                    *para_epochs >= 1 && (ev + iv + mv) > 0
-                })
-                .map(|(_, (_, para_epochs, para_points, _, _, _, _, _, _))| {
-                    para_points / para_epochs
-                })
-                .collect();
-            let max = avg_para_points.iter().max().unwrap_or(&0);
-            let min = avg_para_points.iter().min().unwrap_or(&0);
-
-            // Calculate scores & mutate validator result
-            // NOTE: the tupple has a subset, 5 counters plus the final score like: (subset, para_epochs, para_points, explicit_votes, implicit_votes, missed_vote, score)
-            //
-            aggregator_vec
-                .iter_mut()
-                .filter(|(_, (_, para_epochs, _, ev, iv, mv, _, _, _))| {
-                    *para_epochs >= 1 && (ev + iv + mv) > 0
-                })
-                .for_each(
-                    |(stash, (_, para_epochs, para_points, ev, iv, mv, ba, bu, s))| {
-                        let mvr = *mv as f64 / (*ev + *iv + *mv) as f64;
-                        let bar = *ba as f64 / (*ba + *bu) as f64;
-                        let avg_para_points = *para_points / *para_epochs;
-                        // collation is only taken into account with enough expected blocks
-                        let collation_score = collation.get(stash).and_then(|c| c.score(&shares));
-                        let mcr = collation_score.map(|c| c.mcr);
-                        let score = if max - min > 0 {
-                            performance_score(
-                                (1.0_f64 - mvr) * 0.50_f64
-                                    + bar * 0.25_f64
-                                    + ((avg_para_points - *min) as f64 / (*max - *min) as f64)
-                                        * 0.18_f64
-                                    + (*para_epochs as f64 / total_epochs as f64) * 0.07_f64,
-                                collation_score,
-                            )
-                        } else {
-                            0
-                        };
-                        *s = score;
-                        // Add ranking stats to the validator result
-                        validators.entry(stash.clone()).and_modify(|v| {
-                            v.ranking =
-                                RankingStats::with(score, mvr, avg_para_points, *para_epochs, mcr);
-                        });
-                    },
-                );
-
-            // Filter by subset and min para epochs
-            // min_para_epochs = 1 if total_full_epochs < 12;
-            // min_para_epochs = 2 if total_full_epochs < 24;
-            // min_para_epochs = 3 if total_full_epochs < 36;
-            // min_para_epochs = 4 if total_full_epochs < 48;
-            // min_para_epochs = 5 if total_full_epochs = 48;
-            let min_para_epochs = (total_epochs / 12) + 1;
-
-            let mut i = 0;
-            while i < aggregator_vec.len() {
-                let (address, (subset, para_epochs, _, _, _, _, _, _, _)) = &mut aggregator_vec[i];
-                let not_a_collator = params.collators_only && !collators.contains(address.as_str());
-                if (*subset != params.subset && params.subset != Subset::NotDefined)
-                    || *para_epochs < min_para_epochs
-                    || not_a_collator
-                {
-                    aggregator_vec.remove(i);
-                } else {
-                    i += 1;
-                }
-            }
-
-            // Sort ranking validators by score
-            aggregator_vec.sort_by(
-                |(_, (_, _, _, _, _, _, _, _, a)), (_, (_, _, _, _, _, _, _, _, b))| b.cmp(a),
+            let data = rank_by_performance(
+                sessions,
+                &points_shares(),
+                config.minimum_collation_expected_blocks,
+                &params.subset,
+                params.collators_only,
+                params.size.try_into().unwrap_or_default(),
             );
-
-            // Truncate aggregator
-            if params.size > 0 {
-                aggregator_vec.truncate(params.size.try_into().unwrap());
-            }
-
-            // Create data response
-            let mut data: Vec<ValidatorResult> = Vec::new();
-            for (stash, _) in aggregator_vec {
-                if let Some(val) = validators.get(&stash) {
-                    data.push(val.clone());
-                }
-            }
 
             // Serialize data and cache for one session
             // 1 hour kusama, 4 hours polkadot
@@ -1160,24 +1078,173 @@ async fn get_validators_by_params(
     respond_json(res)
 }
 
+/// Validators of a session, with their collation by parachain
+type SessionValidators = Vec<(ValidatorResult, SessionCollation)>;
+
+/// Score the validators of the sessions, given oldest first, and return them ranked by performance.
+///
+/// ```text
+/// SCORE_1 = (1-MVR) * 0.50
+///         + BAR * 0.25
+///         + (AVG_PV_POINTS - MIN_AVG_PV_POINTS) / (MAX_AVG_PV_POINTS - MIN_AVG_PV_POINTS) * 0.18
+///         + PV_SESSIONS / TOTAL_SESSIONS * 0.07
+/// ```
+///
+/// As in the grades, the newest sessions weight more: `WEIGHT = 0.5 ^ (AGE / H)`, where `AGE` is the
+/// number of sessions back from the newest one and `H` a quarter of the sessions given. `MVR`, `BAR`
+/// and `AVG_PV_POINTS` are the weighted averages of the para sessions, and
+/// `PV_SESSIONS / TOTAL_SESSIONS` is the ratio of the weights.
+///
+/// Validators that also collated, with at least `minimum_collation_blocks` expected blocks over the
+/// sessions, get part of the score from their collation, weighted by the points shares:
+///
+/// ```text
+/// SCORE_2 = SCORE_1 * (1-W) + (1-MCR) * W
+/// ```
+///
+/// where `MCR` is the missed collation ratio of each parachain, weighted missed blocks over weighted
+/// expected blocks, averaged by the shares of the parachains, and `W` is the weighted average over
+/// the sessions of the share of the parachains collated, see `PointsShares::collation_weight`.
+/// Validators without collation keep `SCORE_1`.
+///
+/// Only validators with at least `TOTAL_SESSIONS / 12 + 1` para sessions are returned, filtered by
+/// `subset` if defined. `collators_only` keeps only the validators drawn as collators of a parachain.
+/// `size` 0 returns all of them.
+fn rank_by_performance(
+    sessions: Vec<SessionValidators>,
+    shares: &PointsShares,
+    minimum_collation_blocks: u32,
+    subset: &Subset,
+    collators_only: bool,
+    size: usize,
+) -> Vec<ValidatorResult> {
+    let mut aggregator: BTreeMap<String, ValidatorScoreAggregator> = BTreeMap::new();
+    let mut validators: BTreeMap<String, ValidatorResult> = BTreeMap::new();
+    // collation of each validator over the sessions
+    let mut collation: BTreeMap<String, CollationAggregator> = BTreeMap::new();
+    // validators drawn as collators in any of the sessions
+    let mut collators: BTreeSet<String> = BTreeSet::new();
+    let number_sessions = sessions.len();
+    let total_epochs = number_sessions as u32;
+    let mut total_weights = 0.0_f64;
+
+    for (i, session) in sessions.into_iter().enumerate() {
+        let weight = weight_at(i, number_sessions);
+        total_weights += weight;
+        for (val, session_collation) in session {
+            add_session_to_score(&mut aggregator, weight, &val);
+            if val.is_collator {
+                collators.insert(val.address.clone());
+            }
+            collation.entry(val.address.clone()).or_default().add(
+                weight,
+                &val.collation_summary,
+                &session_collation,
+                shares,
+            );
+            validators.insert(val.address.clone(), val);
+        }
+    }
+
+    // Convert map to vec to be easily sortable and truncated
+    let mut aggregator_vec = Vec::from_iter(aggregator);
+
+    // Normalize avg_para_points
+    let avg_para_points: Vec<f64> = aggregator_vec
+        .iter()
+        .filter(|(_, a)| a.is_scored())
+        .map(|(_, a)| a.avg_para_points())
+        .collect();
+    let max = avg_para_points.iter().copied().fold(0.0_f64, f64::max);
+    let min = avg_para_points.iter().copied().fold(max, f64::min);
+
+    // Calculate scores & mutate validator result
+    aggregator_vec
+        .iter_mut()
+        .filter(|(_, a)| a.is_scored())
+        .for_each(|(stash, a)| {
+            let mvr = a.mvr();
+            let avg_para_points = a.avg_para_points();
+            // collation is only taken into account with enough expected blocks
+            let collation_score = collation
+                .get(stash)
+                .and_then(|c| c.score(shares, minimum_collation_blocks));
+            let mcr = collation_score.map(|c| c.mcr);
+            a.score = if max - min > 0.0 {
+                performance_score(
+                    (1.0_f64 - mvr) * 0.50_f64
+                        + a.bar() * 0.25_f64
+                        + (avg_para_points - min) / (max - min) * 0.18_f64
+                        + a.weights / total_weights * 0.07_f64,
+                    collation_score,
+                )
+            } else {
+                0
+            };
+            // Add ranking stats to the validator result
+            validators.entry(stash.clone()).and_modify(|v| {
+                v.ranking = RankingStats::with(
+                    a.score,
+                    mvr,
+                    avg_para_points.round() as u32,
+                    a.para_epochs,
+                    mcr,
+                );
+            });
+        });
+
+    // Filter by subset and min para epochs
+    // min_para_epochs = 1 if total_full_epochs < 12;
+    // min_para_epochs = 2 if total_full_epochs < 24;
+    // min_para_epochs = 3 if total_full_epochs < 36;
+    // min_para_epochs = 4 if total_full_epochs < 48;
+    // min_para_epochs = 5 if total_full_epochs = 48;
+    let min_para_epochs = (total_epochs / 12) + 1;
+    aggregator_vec.retain(|(address, a)| {
+        (a.subset == *subset || *subset == Subset::NotDefined)
+            && a.para_epochs >= min_para_epochs
+            && (!collators_only || collators.contains(address.as_str()))
+    });
+
+    // Sort ranking validators by score
+    aggregator_vec.sort_by_key(|(_, a)| std::cmp::Reverse(a.score));
+
+    // Truncate aggregator
+    if size > 0 {
+        aggregator_vec.truncate(size);
+    }
+
+    aggregator_vec
+        .into_iter()
+        .filter_map(|(stash, _)| validators.remove(&stash))
+        .collect()
+}
+
 /// Add a session of a validator to the counters of the performance score
 fn add_session_to_score(
     aggregator: &mut BTreeMap<String, ValidatorScoreAggregator>,
+    weight: f64,
     val: &ValidatorResult,
 ) {
-    let (subset, para_epochs, para_points, ev, iv, mv, ba, bu, _) = aggregator
-        .entry(val.address.clone())
-        .or_insert((Subset::NotDefined, 0, 0, 0, 0, 0, 0, 0, 0));
-    *subset = val.profile.subset.clone();
-    *para_epochs += 1;
-    *para_points += val.auth.para_points();
-    *ev += val.para_summary.explicit_votes();
-    *iv += val.para_summary.implicit_votes();
-    *mv += val.para_summary.missed_votes();
+    let entry = aggregator.entry(val.address.clone()).or_default();
+    entry.subset = val.profile.subset.clone();
+    entry.para_epochs += 1;
+    entry.weights += weight;
+    entry.para_points += weight * f64::from(val.auth.para_points());
 
+    // ratios of the session, as in the grades
+    let missed = val.para_summary.missed_votes();
+    let votes = val.para_summary.explicit_votes() + val.para_summary.implicit_votes() + missed;
+    if votes > 0 {
+        entry.votes += votes;
+        entry.mvr += weight * f64::from(missed) / f64::from(votes);
+    }
     if let Some(bitfields) = val.para.get("bitfields") {
-        *ba += bitfields.get("ba").and_then(Value::as_u64).unwrap_or(0);
-        *bu += bitfields.get("bu").and_then(Value::as_u64).unwrap_or(0);
+        let ba = bitfields.get("ba").and_then(Value::as_u64).unwrap_or(0);
+        let bu = bitfields.get("bu").and_then(Value::as_u64).unwrap_or(0);
+        if ba + bu > 0 {
+            entry.bur += weight * bu as f64 / (ba + bu) as f64;
+        }
     }
 }
 
@@ -1399,49 +1466,55 @@ fn performance_score(base: f64, collation: Option<CollationScore>) -> u32 {
 }
 
 /// Collation of a validator aggregated over the sessions of the performance score.
-/// Note: unlike in the grades, all sessions weight the same, as in the rest of the score.
+/// Note: as in the grades, the newest sessions weight more.
 #[derive(Default)]
 struct CollationAggregator {
-    total: CollatorSummary,
-    by_para: SessionCollation,
-    // sum of the collation weights of the sessions
+    // expected blocks, not weighted
+    expected_blocks: u32,
+    // weight, expected and produced blocks of each session, by parachain
+    by_para: BTreeMap<ParaId, Vec<(f64, u32, u32)>>,
+    // weighted sum of the collation weights of the sessions and sum of the weights
+    collation_weights: f64,
     weights: f64,
-    sessions: u32,
 }
 
 impl CollationAggregator {
     fn add(
         &mut self,
+        weight: f64,
         summary: &CollatorSummary,
         session_collation: &SessionCollation,
         shares: &PointsShares,
     ) {
-        self.total.add(summary);
-        for (para_id, para_summary) in session_collation {
-            self.by_para.entry(*para_id).or_default().add(para_summary);
+        self.expected_blocks += summary.eb;
+        for (para_id, c) in session_collation {
+            self.by_para
+                .entry(*para_id)
+                .or_default()
+                .push((weight, c.eb, c.pb));
         }
         let collated = session_collation
             .iter()
             .filter(|(_, c)| c.eb > 0)
             .map(|(id, _)| *id);
-        self.weights += shares.collation_weight(collated);
-        self.sessions += 1;
+        self.collation_weights += weight * shares.collation_weight(collated);
+        self.weights += weight;
     }
 
     /// Collation as part of the score, none without enough expected blocks
-    fn score(&self, shares: &PointsShares) -> Option<CollationScore> {
-        if self.total.eb < CONFIG.minimum_collation_expected_blocks {
+    fn score(&self, shares: &PointsShares, minimum_blocks: u32) -> Option<CollationScore> {
+        if self.expected_blocks < minimum_blocks {
             return None;
         }
         let mcr = mcr_by_shares(
-            self.by_para
-                .iter()
-                .filter_map(|(id, c)| c.mcr().map(|mcr| (*id, mcr))),
+            self.by_para.iter().filter_map(|(id, sessions)| {
+                weighted_mcr(sessions.iter().copied()).map(|mcr| (*id, mcr))
+            }),
             shares,
         )?;
         Some(CollationScore {
             mcr,
-            weight: self.weights / f64::from(self.sessions),
+            weight: self.collation_weights / self.weights,
         })
     }
 }
@@ -2124,14 +2197,99 @@ mod grade_tests {
         };
         let mut aggregator = BTreeMap::new();
 
-        add_session_to_score(&mut aggregator, &session(10, 2, 100));
-        let (subset, para_epochs, _, ev, _, mv, ba, bu, _) = aggregator["a"].clone();
-        assert_eq!(subset, Subset::TVP);
-        assert_eq!((para_epochs, ev, mv, ba, bu), (1, 10, 2, 100, 1));
+        add_session_to_score(&mut aggregator, 0.5, &session(8, 2, 3));
+        let a: &ValidatorScoreAggregator = &aggregator["a"];
+        assert_eq!(a.subset, Subset::TVP);
+        assert_eq!((a.para_epochs, a.votes), (1, 10));
+        assert!((a.mvr() - 0.2).abs() < 1e-9);
+        assert!((a.bar() - 0.75).abs() < 1e-9);
 
-        add_session_to_score(&mut aggregator, &session(20, 3, 200));
-        let (_, para_epochs, _, ev, _, mv, ba, bu, _) = aggregator["a"].clone();
-        assert_eq!((para_epochs, ev, mv, ba, bu), (2, 30, 5, 300, 2));
+        // the newest session has twice the weight and nothing missed
+        add_session_to_score(&mut aggregator, 1.0, &session(10, 0, 3));
+        let a = &aggregator["a"];
+        assert_eq!((a.para_epochs, a.votes), (2, 20));
+        assert!((a.mvr() - 0.5 * 0.2 / 1.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn performance_ranking_favours_the_newest_sessions() {
+        let shares = PointsShares {
+            relay: 440,
+            paras: BTreeMap::new(),
+        };
+        let validator = |address: &str, missed_votes| {
+            let mut val = ValidatorResult {
+                address: address.to_string(),
+                ..Default::default()
+            };
+            val.para_summary.explicit_votes = 100 - missed_votes;
+            val.para_summary.missed_votes = missed_votes;
+            (val, SessionCollation::default())
+        };
+        // a third validator with other points, as the points of all validators can not be equal
+        let other = || {
+            let (mut val, collation) = validator("other", 100);
+            val.para_summary.explicit_votes = 0;
+            val.auth = serde_json::from_value(serde_json::json!({
+                "aix": 0, "sp": 0, "ep": 1000, "ab": []
+            }))
+            .unwrap();
+            (val, collation)
+        };
+        // both miss the same votes, `early` in the oldest session and `late` in the newest
+        let sessions = vec![
+            vec![validator("early", 20), validator("late", 0), other()],
+            vec![validator("early", 0), validator("late", 0), other()],
+            vec![validator("early", 0), validator("late", 20), other()],
+        ];
+
+        let ranked =
+            rank_by_performance(sessions.clone(), &shares, 24, &Subset::NotDefined, false, 0);
+        let order: Vec<&str> = ranked.iter().map(|v| v.address.as_str()).collect();
+        let position = |address| order.iter().position(|a| *a == address).unwrap();
+        assert!(position("early") < position("late"));
+
+        let ranking = |address| &ranked[position(address)].ranking;
+        // H = 3/4, the weights from the oldest to the newest session
+        let weights = [
+            session_weight(2, 3),
+            session_weight(1, 3),
+            session_weight(0, 3),
+        ];
+        let total: f64 = weights.iter().sum();
+        assert!((ranking("early").mvr - 0.2 * weights[0] / total).abs() < 1e-9);
+        assert!((ranking("late").mvr - 0.2 * weights[2] / total).abs() < 1e-9);
+        assert_eq!(ranking("early").para_epochs, 3);
+
+        // only the best one
+        let ranked = rank_by_performance(sessions, &shares, 24, &Subset::NotDefined, false, 1);
+        assert_eq!(ranked.len(), 1);
+    }
+
+    #[test]
+    fn performance_ranking_participation_favours_the_newest_sessions() {
+        let shares = PointsShares::default();
+        let validator = |address: &str, points: u32| {
+            let mut val = ValidatorResult {
+                address: address.to_string(),
+                ..Default::default()
+            };
+            val.para_summary.explicit_votes = 100;
+            val.auth = serde_json::from_value(serde_json::json!({
+                "aix": 0, "sp": 0, "ep": points, "ab": []
+            }))
+            .unwrap();
+            (val, SessionCollation::default())
+        };
+        // the same figures, `gone` was a para validator in the oldest session and `new` in the newest
+        let sessions = vec![
+            vec![validator("gone", 100), validator("other", 200)],
+            vec![validator("new", 100), validator("other", 200)],
+        ];
+
+        let ranked = rank_by_performance(sessions, &shares, 24, &Subset::NotDefined, false, 0);
+        let order: Vec<&str> = ranked.iter().map(|v| v.address.as_str()).collect();
+        assert_eq!(order, ["other", "new", "gone"]);
     }
 
     #[test]
@@ -2162,27 +2320,40 @@ mod grade_tests {
         let mut aggregator = CollationAggregator::default();
         // collated on both parachains in one session and only validated in the other
         aggregator.add(
+            1.0,
             &summary(36, 30),
             &SessionCollation::from([(1000, summary(24, 24)), (1004, summary(12, 6))]),
             &shares,
         );
         aggregator.add(
+            1.0,
             &CollatorSummary::default(),
             &SessionCollation::default(),
             &shares,
         );
-        let score = aggregator.score(&shares).unwrap();
+        let score = aggregator.score(&shares, 24).unwrap();
         assert!((score.mcr - 0.25).abs() < 1e-9);
         assert!((score.weight - 0.25).abs() < 1e-9);
 
         // not enough blocks expected
         let mut aggregator = CollationAggregator::default();
         aggregator.add(
+            1.0,
             &summary(12, 12),
             &SessionCollation::from([(1000, summary(12, 12))]),
             &shares,
         );
-        assert_eq!(aggregator.score(&shares), None);
+        assert_eq!(aggregator.score(&shares, 24), None);
+
+        // the newest session weights more, in the mcr and in the collation weight
+        let mut aggregator = CollationAggregator::default();
+        let missed = SessionCollation::from([(1000, summary(24, 12))]);
+        let full = SessionCollation::from([(1000, summary(24, 24))]);
+        aggregator.add(0.5, &summary(24, 12), &missed, &shares);
+        aggregator.add(1.0, &summary(24, 24), &full, &shares);
+        let score = aggregator.score(&shares, 24).unwrap();
+        assert!((score.mcr - 6.0 / 36.0).abs() < 1e-9);
+        assert!((score.weight - 1.0 / 3.0).abs() < 1e-9);
     }
 
     #[test]
