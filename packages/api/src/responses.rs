@@ -1035,6 +1035,23 @@ pub struct CollatorSlotResult {
     pub closed: Vec<crate::handlers::slots::SlotResult>,
 }
 
+/// Grade of a collator of a parachain over its last sessions
+#[derive(Debug, Serialize, Default)]
+pub struct CollatorGradeResult {
+    pub address: String,
+    pub chain_key: String,
+    pub para_id: ParaId,
+    pub grade: String,
+    // sessions in which the collator owned slots over the requested sessions
+    pub slots_inclusion: f64,
+    pub produced_blocks_total: u32,
+    pub missed_blocks_total: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_session: Option<EpochIndex>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to_session: Option<EpochIndex>,
+}
+
 /// A single collator of a parachain session
 #[derive(Debug, Serialize)]
 pub struct CollatorByStashResult {
@@ -1213,8 +1230,10 @@ pub struct ValidatorGradeResult {
     pub collation_slots_inclusion: f64,
     pub collation_produced_blocks_total: u32,
     pub collation_missed_blocks_total: u32,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub sessions: Vec<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_session: Option<EpochIndex>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to_session: Option<EpochIndex>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sessions_data: Vec<ValidatorResult>,
 }
