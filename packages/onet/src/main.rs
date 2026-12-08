@@ -63,6 +63,21 @@ fn main() {
         env!("CARGO_PKG_DESCRIPTION")
     );
 
+    // Note: checked here as the configuration is loaded before the logger is initialized
+    let points_shares = config.relay_points_share
+        + config.asset_hub_points_share
+        + config.people_points_share
+        + config.bulletin_points_share;
+    if points_shares != 1000 {
+        warn!(
+            "The points shares are in parts per 1000 but add up to {points_shares}: ONET_RELAY_POINTS_SHARE={}, ONET_ASSET_HUB_POINTS_SHARE={}, ONET_PEOPLE_POINTS_SHARE={}, ONET_BULLETIN_POINTS_SHARE={}",
+            config.relay_points_share,
+            config.asset_hub_points_share,
+            config.people_points_share,
+            config.bulletin_points_share
+        );
+    }
+
     // if backfill sessions are configured, this will run and exit before starting the APP
     if !config.backfill_sessions.is_empty() {
         let session_indices = offline::parse_backfill_sessions(&config.backfill_sessions);

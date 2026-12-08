@@ -287,6 +287,37 @@ fn default_bulletin_para_id() -> u32 {
     1010
 }
 
+/// default relay points share used in the validator grade calculation and performance score
+/// value is given in parts per 1000 (445 = 44.5%)
+fn default_relay_points_share() -> u32 {
+    440
+}
+
+/// default asset hub points share used in the validator grade calculation and performance score
+/// value is given in parts per 1000 (445 = 44.5%)
+fn default_asset_hub_points_share() -> u32 {
+    220
+}
+
+/// default people points share used in the validator grade calculation and performance score
+/// value is given in parts per 1000 (445 = 44.5%)
+fn default_people_points_share() -> u32 {
+    220
+}
+
+/// default bulletin points share used in the validator grade calculation and performance score
+/// value is given in parts per 1000 (445 = 44.5%)
+fn default_bulletin_points_share() -> u32 {
+    120
+}
+
+/// provides default value for minimum_collation_expected_blocks if ONET_MINIMUM_COLLATION_EXPECTED_BLOCKS
+/// env var is not set. It is the minimum blocks a validator must be expected to produce, over the
+/// requested sessions, for its collation to be part of the performance score (two slots of 12 blocks)
+fn default_minimum_collation_expected_blocks() -> u32 {
+    24
+}
+
 /// provides default value for discobery_epoch_rate if ONET_DISCOVERY_EPOCH_RATE env var is not set
 /// recommended value is 1 for every session on Polkadot and 2 for every 2 sessions on Kusama
 fn default_discovery_epoch_rate() -> u64 {
@@ -339,6 +370,16 @@ pub struct Config {
     pub maximum_history_eras: u32,
     #[serde(default = "default_maximum_number_last_sessions")]
     pub maximum_number_last_sessions: u32,
+    #[serde(default = "default_relay_points_share")]
+    pub relay_points_share: u32,
+    #[serde(default = "default_asset_hub_points_share")]
+    pub asset_hub_points_share: u32,
+    #[serde(default = "default_people_points_share")]
+    pub people_points_share: u32,
+    #[serde(default = "default_bulletin_points_share")]
+    pub bulletin_points_share: u32,
+    #[serde(default = "default_minimum_collation_expected_blocks")]
+    pub minimum_collation_expected_blocks: u32,
     #[serde(default = "default_maximum_reports")]
     pub maximum_reports: u32,
     #[serde(default = "default_mvr_level_1")]

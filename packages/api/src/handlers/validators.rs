@@ -48,7 +48,8 @@ use onet_records::{
     collation_grade,
     collators::{CollationIndex, CollatorSummary},
     grade, session_weight, weighted_average, weighted_mcr, BitfieldsRecord, BlockNumber,
-    DiscoveryRecord, EpochIndex, Grade, Subset, ValidatorProfileRecord,
+    CollationScore, DiscoveryRecord, EpochIndex, Grade, ParaId, PointsShares, Subset,
+    ValidatorProfileRecord,
 };
 use redis::aio::MultiplexedConnection as Connection;
 use serde::{de::Deserializer, Deserialize};
@@ -110,6 +111,11 @@ enum Report {
     Other = 4,
     NotDefined = 5,
 }
+
+type Sessions = Vec<EpochIndex>;
+
+// NOTE: the tuple has a subset, 7 counters plus the final score like: (subset, para_epochs, para_points, explicit_votes, implicit_votes, missed_votes, bitfields_availability, bitfields_unavailability, score)
+type ValidatorScoreAggregator = (Subset, u32, u32, u32, u32, u32, u64, u64, u32);
 
 #[derive(Debug, Deserialize, Clone, PartialEq)]
 pub struct Params {
@@ -196,10 +202,6 @@ fn default_report() -> Report {
 fn default_index() -> Index {
     Index::Current
 }
-
-type Sessions = Vec<EpochIndex>;
-// NOTE: the tuple has a subset, 7 counters plus the final score like: (subset, para_epochs, para_points, explicit_votes, implicit_votes, missed_votes, bitfields_availability, bitfields_unavailability, score)
-type ValidatorScoreAggregator = (Subset, u32, u32, u32, u32, u32, u64, u64, u32);
 
 fn default_sessions() -> Sessions {
     vec![]
@@ -846,10 +848,12 @@ async fn get_validators_by_params(
     // Calculate a score based on the formula
     // SCORE_1 = (1-MVR)*0.50 + BAR * 0.25 + ((AVG_PV_POINTS - MIN_AVG_PV_POINTS)/(MAX_AVG_PV_POINTS-MIN_AVG_PV_POINTS))*0.18 + (PV_SESSIONS/TOTAL_SESSIONS)*0.07
     //
-    // Validators that also collated, with at least MIN_COLLATION_EXPECTED_BLOCKS expected blocks
-    // over the sessions, get 25% of the score from the produced blocks ratio:
-    // SCORE_2 = SCORE_1 * 0.75 + (1-MCR) * 0.25
-    // where MCR = 1 - (PRODUCED_BLOCKS/EXPECTED_BLOCKS) summed over the sessions.
+    // Validators that also collated, with at least `minimum_collation_expected_blocks` (config) expected blocks
+    // over the sessions, get part of the score from their collation, weighted by the points shares:
+    // SCORE_2 = SCORE_1 * (1-W) + (1-MCR) * W
+    // where MCR is the missed collation ratio of each parachain, 1 - (PRODUCED_BLOCKS/EXPECTED_BLOCKS)
+    // summed over the sessions, averaged by the shares of the parachains, and W is the average over
+    // the sessions of the share of the parachains collated, see `PointsShares::collation_weight`.
     // Validators without collation keep SCORE_1.
     //
     // collators_only=true keeps only the validators drawn as collators of a parachain (is_collator).
@@ -876,8 +880,9 @@ async fn get_validators_by_params(
             //
             let mut aggregator: BTreeMap<String, ValidatorScoreAggregator> = BTreeMap::new();
             let mut validators: BTreeMap<String, ValidatorResult> = BTreeMap::new();
-            // collation of each validator summed over the sessions
-            let mut collation: BTreeMap<String, CollatorSummary> = BTreeMap::new();
+            // collation of each validator over the sessions
+            let mut collation: BTreeMap<String, CollationAggregator> = BTreeMap::new();
+            let shares = points_shares();
             // validators drawn as collators in any of the sessions
             let mut collators: BTreeSet<String> = BTreeSet::new();
             let mut total_epochs: u32 = 0;
@@ -903,38 +908,21 @@ async fn get_validators_by_params(
                             cache.clone(),
                         )
                         .await?;
-                        // NOTE: the tupple has a subset, 7 counters plus the final score like: (subset, para_epochs, para_points, explicit_votes, implicit_votes, missed_vote, bitfields_availability, bitfields_unavailability, score)
-                        aggregator
-                            .entry(val.address.clone())
-                            .and_modify(
-                                |(subset, para_epochs, para_points, ev, iv, mv, ba, bu, _)| {
-                                    *subset = val.profile.subset.clone();
-                                    *para_epochs += 1;
-                                    *para_points += val.auth.para_points();
-                                    *ev += val.para_summary.explicit_votes();
-                                    *iv += val.para_summary.implicit_votes();
-                                    *mv += val.para_summary.missed_votes();
-
-                                    if let Some(value) = val.para.get("bitfields") {
-                                        if let Some(obj) = value.as_object() {
-                                            if let Some(v) = obj["ba"].as_number() {
-                                                *ba += v.as_u64().unwrap_or(0);
-                                            }
-                                            if let Some(v) = obj["bu"].as_number() {
-                                                *bu += v.as_u64().unwrap_or(0);
-                                            }
-                                        }
-                                    }
-                                },
-                            )
-                            .or_insert((Subset::NotDefined, 0, 0, 0, 0, 0, 0, 0, 0));
+                        add_session_to_score(&mut aggregator, &val);
                         if val.is_collator {
                             collators.insert(val.address.clone());
                         }
-                        collation
-                            .entry(val.address.clone())
-                            .or_default()
-                            .add(&val.collation_summary);
+                        let session_collation = get_session_collation(
+                            &mut conn,
+                            &(*key).clone().into(),
+                            &val.collation_summary,
+                        )
+                        .await?;
+                        collation.entry(val.address.clone()).or_default().add(
+                            &val.collation_summary,
+                            &session_collation,
+                            &shares,
+                        );
                         validators.insert(val.address.clone(), val);
                     }
                     total_epochs += 1;
@@ -972,10 +960,8 @@ async fn get_validators_by_params(
                         let bar = *ba as f64 / (*ba + *bu) as f64;
                         let avg_para_points = *para_points / *para_epochs;
                         // collation is only taken into account with enough expected blocks
-                        let mcr = collation
-                            .get(stash)
-                            .filter(|c| c.eb >= MIN_COLLATION_EXPECTED_BLOCKS)
-                            .and_then(|c| c.mcr());
+                        let collation_score = collation.get(stash).and_then(|c| c.score(&shares));
+                        let mcr = collation_score.map(|c| c.mcr);
                         let score = if max - min > 0 {
                             performance_score(
                                 (1.0_f64 - mvr) * 0.50_f64
@@ -983,7 +969,7 @@ async fn get_validators_by_params(
                                     + ((avg_para_points - *min) as f64 / (*max - *min) as f64)
                                         * 0.18_f64
                                     + (*para_epochs as f64 / total_epochs as f64) * 0.07_f64,
-                                mcr,
+                                collation_score,
                             )
                         } else {
                             0
@@ -1172,6 +1158,27 @@ async fn get_validators_by_params(
     .await?;
 
     respond_json(res)
+}
+
+/// Add a session of a validator to the counters of the performance score
+fn add_session_to_score(
+    aggregator: &mut BTreeMap<String, ValidatorScoreAggregator>,
+    val: &ValidatorResult,
+) {
+    let (subset, para_epochs, para_points, ev, iv, mv, ba, bu, _) = aggregator
+        .entry(val.address.clone())
+        .or_insert((Subset::NotDefined, 0, 0, 0, 0, 0, 0, 0, 0));
+    *subset = val.profile.subset.clone();
+    *para_epochs += 1;
+    *para_points += val.auth.para_points();
+    *ev += val.para_summary.explicit_votes();
+    *iv += val.para_summary.implicit_votes();
+    *mv += val.para_summary.missed_votes();
+
+    if let Some(bitfields) = val.para.get("bitfields") {
+        *ba += bitfields.get("ba").and_then(Value::as_u64).unwrap_or(0);
+        *bu += bitfields.get("bu").and_then(Value::as_u64).unwrap_or(0);
+    }
 }
 
 /// Set the last block ever authored by each validator on the relay chain.
@@ -1381,18 +1388,95 @@ fn parse_cached_validators(serialized_data: &str) -> Option<Vec<ValidatorResult>
     }
 }
 
-/// Minimum blocks a validator must be expected to produce, over the requested sessions, for
-/// its collation to be part of the performance score (two slots of 12 blocks)
-const MIN_COLLATION_EXPECTED_BLOCKS: u32 = 24;
-
-/// Performance score scaled to an integer. Validators that also collated get 25% of the score
-/// from the produced blocks ratio (1 - mcr), the remaining 75% is the score without collation.
-fn performance_score(base: f64, mcr: Option<f64>) -> u32 {
-    let score = match mcr {
-        Some(mcr) => base * 0.75_f64 + (1.0_f64 - mcr) * 0.25_f64,
+/// Performance score scaled to an integer. Validators that also collated get the weight of their
+/// collation from the produced blocks ratio (1 - mcr), the remainder is the score without collation.
+fn performance_score(base: f64, collation: Option<CollationScore>) -> u32 {
+    let score = match collation {
+        Some(c) => base * (1.0 - c.weight) + (1.0 - c.mcr) * c.weight,
         None => base,
     };
     (score * 1000000.0_f64) as u32
+}
+
+/// Collation of a validator aggregated over the sessions of the performance score.
+/// Note: unlike in the grades, all sessions weight the same, as in the rest of the score.
+#[derive(Default)]
+struct CollationAggregator {
+    total: CollatorSummary,
+    by_para: SessionCollation,
+    // sum of the collation weights of the sessions
+    weights: f64,
+    sessions: u32,
+}
+
+impl CollationAggregator {
+    fn add(
+        &mut self,
+        summary: &CollatorSummary,
+        session_collation: &SessionCollation,
+        shares: &PointsShares,
+    ) {
+        self.total.add(summary);
+        for (para_id, para_summary) in session_collation {
+            self.by_para.entry(*para_id).or_default().add(para_summary);
+        }
+        let collated = session_collation
+            .iter()
+            .filter(|(_, c)| c.eb > 0)
+            .map(|(id, _)| *id);
+        self.weights += shares.collation_weight(collated);
+        self.sessions += 1;
+    }
+
+    /// Collation as part of the score, none without enough expected blocks
+    fn score(&self, shares: &PointsShares) -> Option<CollationScore> {
+        if self.total.eb < CONFIG.minimum_collation_expected_blocks {
+            return None;
+        }
+        let mcr = mcr_by_shares(
+            self.by_para
+                .iter()
+                .filter_map(|(id, c)| c.mcr().map(|mcr| (*id, mcr))),
+            shares,
+        )?;
+        Some(CollationScore {
+            mcr,
+            weight: self.weights / f64::from(self.sessions),
+        })
+    }
+}
+
+/// Average of the mcr of the parachains by their shares, none if none of them has a share
+fn mcr_by_shares(
+    mcrs: impl IntoIterator<Item = (ParaId, f64)>,
+    shares: &PointsShares,
+) -> Option<f64> {
+    weighted_average(
+        mcrs.into_iter()
+            .map(|(para_id, mcr)| (f64::from(shares.para(para_id)), mcr)),
+    )
+}
+
+/// Collation by parachain of a validator in a session.
+/// Note: it is only read if the validator collated, as given by its summary.
+async fn get_session_collation(
+    conn: &mut Connection,
+    authority_key: &AuthorityKey,
+    summary: &CollatorSummary,
+) -> Result<SessionCollation, ApiError> {
+    if summary.is_empty() {
+        return Ok(SessionCollation::default());
+    }
+    let stats_key = CacheKey::AuthorityRecordVerbose(authority_key.to_string(), Verbosity::Stats);
+    Ok(redis::cmd("HGET")
+        .arg(stats_key)
+        .arg("collation_stats")
+        .query_async::<Option<String>>(conn)
+        .await
+        .map_err(CacheError::RedisCMDError)?
+        .map(|s| serde_json::from_str(&s))
+        .transpose()?
+        .unwrap_or_default())
 }
 
 /// Collation of a validator over the sessions
@@ -1401,8 +1485,7 @@ struct CollationGrade {
     slots_inclusion: f64,
     produced_blocks: u32,
     missed_blocks: u32,
-    // missed collation ratio, none if the validator did not collate
-    mcr: Option<f64>,
+    score: Option<CollationScore>,
 }
 
 /// Weight of the session at the position `index` of `len` sessions, oldest first
@@ -1410,16 +1493,77 @@ fn weight_at(index: usize, len: usize) -> f64 {
     session_weight((len - 1 - index) as u32, len as u32)
 }
 
-/// Sum the collation of the sessions and calculate the missed collation ratio over them.
-/// Note: `data` has one entry by session, oldest first. The totals are not weighted, but in the ratio
-/// the newest sessions weight more, see `session_weight`.
-fn calculate_collation(data: &[ValidatorResult], number_last_sessions: u32) -> CollationGrade {
+/// Shares of the points by chain, as configured
+fn points_shares() -> PointsShares {
+    PointsShares {
+        relay: CONFIG.relay_points_share,
+        paras: BTreeMap::from([
+            (CONFIG.asset_hub_para_id, CONFIG.asset_hub_points_share),
+            (CONFIG.people_para_id, CONFIG.people_points_share),
+            (CONFIG.bulletin_para_id, CONFIG.bulletin_points_share),
+        ]),
+    }
+}
+
+/// Collation of a validator in a session, by parachain
+type SessionCollation = BTreeMap<ParaId, CollatorSummary>;
+
+/// Sum the collation of the sessions and calculate its score over them.
+/// Note: `validator_data` and `collation_data` have one entry by session, oldest first. The totals are not weighted,
+/// but in the score the newest sessions weight more, see `session_weight`:
+/// - mcr: the weighted mcr of each parachain, averaged by the points share of the parachains
+/// - weight: average of the collation weight of the sessions in which the validator had duties
+fn calculate_collation(
+    validator_data: &[ValidatorResult],
+    collation_data: &[SessionCollation],
+    shares: &PointsShares,
+    number_last_sessions: u32,
+) -> CollationGrade {
     let mut total = CollatorSummary::default();
     let mut sessions = 0_u32;
-    for validator in data.iter().filter(|v| !v.collation_summary.is_empty()) {
+    for validator in validator_data
+        .iter()
+        .filter(|v| !v.collation_summary.is_empty())
+    {
         total.add(&validator.collation_summary);
         sessions += 1;
     }
+
+    // mcr of each parachain
+    let para_ids: BTreeSet<ParaId> = collation_data
+        .iter()
+        .flat_map(|s| s.keys().copied())
+        .collect();
+    let mcr = mcr_by_shares(
+        para_ids.into_iter().filter_map(|para_id| {
+            weighted_mcr(collation_data.iter().enumerate().filter_map(|(i, s)| {
+                s.get(&para_id)
+                    .map(|c| (weight_at(i, collation_data.len()), c.eb, c.pb))
+            }))
+            .map(|mcr| (para_id, mcr))
+        }),
+        shares,
+    );
+
+    // collation weight, sessions without any duty are not taken into account
+    let weight = weighted_average(
+        validator_data
+            .iter()
+            .zip(collation_data)
+            .enumerate()
+            .filter(|(_, (v, s))| v.is_para || s.values().any(|c| c.eb > 0))
+            .map(|(i, (_, s))| {
+                let collated = s.iter().filter(|(_, c)| c.eb > 0).map(|(id, _)| *id);
+                (
+                    weight_at(i, validator_data.len()),
+                    shares.collation_weight(collated),
+                )
+            }),
+    )
+    .unwrap_or_default();
+
+    let score = mcr.map(|mcr| CollationScore { mcr, weight });
+
     CollationGrade {
         slots_inclusion: if number_last_sessions > 0 {
             sessions as f64 / number_last_sessions as f64
@@ -1428,13 +1572,7 @@ fn calculate_collation(data: &[ValidatorResult], number_last_sessions: u32) -> C
         },
         produced_blocks: total.pb,
         missed_blocks: total.eb.saturating_sub(total.pb),
-        mcr: weighted_mcr(data.iter().enumerate().map(|(i, v)| {
-            (
-                weight_at(i, data.len()),
-                v.collation_summary.eb,
-                v.collation_summary.pb,
-            )
-        })),
+        score,
     }
 }
 
@@ -1473,7 +1611,9 @@ async fn calculate_validator_grade_by_stash(
             .map_err(CacheError::RedisCMDError)?,
     };
 
-    let mut data: Vec<ValidatorResult> = Vec::new();
+    let mut validator_data: Vec<ValidatorResult> = Vec::new();
+    // collation by parachain of each session in `validator_data`
+    let mut collation_data: Vec<SessionCollation> = Vec::new();
 
     if params.number_last_sessions > 0
         && params.number_last_sessions <= config.maximum_number_last_sessions
@@ -1484,7 +1624,7 @@ async fn calculate_validator_grade_by_stash(
             if session_index >= requested_session_index {
                 last = None;
             } else {
-                let (validator_data, _) = get_validator_by_stash_and_index(
+                let (session_data, authority_key) = get_validator_by_stash_and_index(
                     stash,
                     session_index,
                     false,
@@ -1495,7 +1635,14 @@ async fn calculate_validator_grade_by_stash(
                 )
                 .await?;
 
-                data.push(validator_data.clone());
+                let collation = get_session_collation(
+                    &mut conn,
+                    &authority_key,
+                    &session_data.collation_summary,
+                )
+                .await?;
+                collation_data.push(collation);
+                validator_data.push(session_data);
 
                 last = Some(session_index + 1);
             }
@@ -1510,18 +1657,23 @@ async fn calculate_validator_grade_by_stash(
     }
 
     // calculate auth_epochs and para_epochs
-    let auth_epochs = data.iter().filter(|v| v.is_auth).count();
-    let para_epochs = data.iter().filter(|v| v.is_para).count();
+    let auth_epochs = validator_data.iter().filter(|v| v.is_auth).count();
+    let para_epochs = validator_data.iter().filter(|v| v.is_para).count();
 
     // collation of the sessions, if the validator collated
-    let collation = calculate_collation(&data, params.number_last_sessions);
+    let collation = calculate_collation(
+        &validator_data,
+        &collation_data,
+        &points_shares(),
+        params.number_last_sessions,
+    );
 
     if para_epochs == 0 {
         // Note: a validator that is not a para authority can still be a collator,
         // in that case the grade only reflects the collation
         let grade = collation
-            .mcr
-            .map(collation_grade)
+            .score
+            .map(|c| collation_grade(c.mcr))
             .unwrap_or(Grade::NA)
             .to_string();
         if params.summary {
@@ -1533,7 +1685,7 @@ async fn calculate_validator_grade_by_stash(
                 collation_slots_inclusion: collation.slots_inclusion,
                 collation_produced_blocks_total: collation.produced_blocks,
                 collation_missed_blocks_total: collation.missed_blocks,
-                sessions_data: data,
+                sessions_data: validator_data,
                 ..Default::default()
             });
         }
@@ -1553,10 +1705,11 @@ async fn calculate_validator_grade_by_stash(
 
     // calculate mvr if para_epochs > 0, the newest sessions weight more
     let para_sessions = || {
-        data.iter()
+        validator_data
+            .iter()
             .enumerate()
             .filter(|(_, v)| v.is_para)
-            .map(|(i, v)| (weight_at(i, data.len()), v))
+            .map(|(i, v)| (weight_at(i, validator_data.len()), v))
     };
 
     let mvr = weighted_average(para_sessions().map(|(weight, v)| {
@@ -1595,32 +1748,32 @@ async fn calculate_validator_grade_by_stash(
     if params.summary {
         return Ok(ValidatorGradeResult {
             address: stash.to_string(),
-            grade: grade(mvr, bur, collation.mcr).to_string(),
+            grade: grade(mvr, bur, collation.score).to_string(),
             authority_inclusion: auth_epochs as f64 / params.number_last_sessions as f64,
             para_authority_inclusion: para_epochs as f64 / params.number_last_sessions as f64,
-            explicit_votes_total: data
+            explicit_votes_total: validator_data
                 .iter()
                 .filter(|v| v.is_para)
                 .map(|v| v.para_summary.explicit_votes)
                 .sum(),
-            implicit_votes_total: data
+            implicit_votes_total: validator_data
                 .iter()
                 .filter(|v| v.is_para)
                 .map(|v| v.para_summary.implicit_votes)
                 .sum(),
-            missed_votes_total: data
+            missed_votes_total: validator_data
                 .iter()
                 .filter(|v| v.is_para)
                 .map(|v| v.para_summary.missed_votes)
                 .sum(),
-            bitfields_availability_total: data
+            bitfields_availability_total: validator_data
                 .iter()
                 .filter(|v| v.is_para)
                 .filter_map(|v| v.para.get("bitfields"))
                 .filter_map(|value| serde_json::from_value::<BitfieldsRecord>(value.clone()).ok())
                 .map(|bitfields| bitfields.availability())
                 .sum(),
-            bitfields_unavailability_total: data
+            bitfields_unavailability_total: validator_data
                 .iter()
                 .filter(|v| v.is_para)
                 .filter_map(|v| v.para.get("bitfields"))
@@ -1630,39 +1783,39 @@ async fn calculate_validator_grade_by_stash(
             collation_slots_inclusion: collation.slots_inclusion,
             collation_produced_blocks_total: collation.produced_blocks,
             collation_missed_blocks_total: collation.missed_blocks,
-            sessions_data: data,
+            sessions_data: validator_data,
             ..Default::default()
         });
     }
 
     Ok(ValidatorGradeResult {
         address: stash.to_string(),
-        grade: grade(mvr, bur, collation.mcr).to_string(),
+        grade: grade(mvr, bur, collation.score).to_string(),
         authority_inclusion: auth_epochs as f64 / params.number_last_sessions as f64,
         para_authority_inclusion: para_epochs as f64 / params.number_last_sessions as f64,
-        explicit_votes_total: data
+        explicit_votes_total: validator_data
             .iter()
             .filter(|v| v.is_para)
             .map(|v| v.para_summary.explicit_votes)
             .sum(),
-        implicit_votes_total: data
+        implicit_votes_total: validator_data
             .iter()
             .filter(|v| v.is_para)
             .map(|v| v.para_summary.implicit_votes)
             .sum(),
-        missed_votes_total: data
+        missed_votes_total: validator_data
             .iter()
             .filter(|v| v.is_para)
             .map(|v| v.para_summary.missed_votes)
             .sum(),
-        bitfields_availability_total: data
+        bitfields_availability_total: validator_data
             .iter()
             .filter(|v| v.is_para)
             .filter_map(|v| v.para.get("bitfields"))
             .filter_map(|value| serde_json::from_value::<BitfieldsRecord>(value.clone()).ok())
             .map(|bitfields| bitfields.availability())
             .sum(),
-        bitfields_unavailability_total: data
+        bitfields_unavailability_total: validator_data
             .iter()
             .filter(|v| v.is_para)
             .filter_map(|v| v.para.get("bitfields"))
@@ -1954,53 +2107,140 @@ mod grade_tests {
     }
 
     #[test]
+    fn performance_score_counts_every_session_including_the_first() {
+        let session = |explicit_votes, missed_votes, ba: u32| {
+            let mut val = ValidatorResult {
+                address: "a".to_string(),
+                ..Default::default()
+            };
+            val.profile.subset = Subset::TVP;
+            val.para_summary.explicit_votes = explicit_votes;
+            val.para_summary.missed_votes = missed_votes;
+            val.para.insert(
+                "bitfields".to_string(),
+                serde_json::json!({ "ba": ba, "bu": 1 }),
+            );
+            val
+        };
+        let mut aggregator = BTreeMap::new();
+
+        add_session_to_score(&mut aggregator, &session(10, 2, 100));
+        let (subset, para_epochs, _, ev, _, mv, ba, bu, _) = aggregator["a"].clone();
+        assert_eq!(subset, Subset::TVP);
+        assert_eq!((para_epochs, ev, mv, ba, bu), (1, 10, 2, 100, 1));
+
+        add_session_to_score(&mut aggregator, &session(20, 3, 200));
+        let (_, para_epochs, _, ev, _, mv, ba, bu, _) = aggregator["a"].clone();
+        assert_eq!((para_epochs, ev, mv, ba, bu), (2, 30, 5, 300, 2));
+    }
+
+    #[test]
     fn performance_score_with_and_without_collation() {
+        let collation = |mcr| Some(CollationScore { mcr, weight: 0.25 });
         // without collation the score is unchanged
         assert_eq!(performance_score(0.8, None), 800_000);
         // a perfect collation does not change a perfect score
-        assert_eq!(performance_score(1.0, Some(0.0)), 1_000_000);
-        // 75% of the score plus 25% of the produced blocks ratio
-        assert_eq!(performance_score(0.8, Some(0.0)), 850_000);
-        assert_eq!(performance_score(0.8, Some(1.0)), 600_000);
-        assert_eq!(performance_score(1.0, Some(0.2)), 950_000);
+        assert_eq!(performance_score(1.0, collation(0.0)), 1_000_000);
+        // the weight of the collation comes from the produced blocks ratio
+        assert_eq!(performance_score(0.8, collation(0.0)), 850_000);
+        assert_eq!(performance_score(0.8, collation(1.0)), 600_000);
+        assert_eq!(performance_score(1.0, collation(0.2)), 950_000);
+    }
+
+    #[test]
+    fn performance_collation_is_weighted_by_the_points_shares() {
+        let shares = PointsShares {
+            relay: 440,
+            paras: BTreeMap::from([(1000, 220), (1004, 220)]),
+        };
+        let summary = |eb, pb| CollatorSummary {
+            os: 1,
+            eb,
+            pb,
+            ..Default::default()
+        };
+        let mut aggregator = CollationAggregator::default();
+        // collated on both parachains in one session and only validated in the other
+        aggregator.add(
+            &summary(36, 30),
+            &SessionCollation::from([(1000, summary(24, 24)), (1004, summary(12, 6))]),
+            &shares,
+        );
+        aggregator.add(
+            &CollatorSummary::default(),
+            &SessionCollation::default(),
+            &shares,
+        );
+        let score = aggregator.score(&shares).unwrap();
+        assert!((score.mcr - 0.25).abs() < 1e-9);
+        assert!((score.weight - 0.25).abs() < 1e-9);
+
+        // not enough blocks expected
+        let mut aggregator = CollationAggregator::default();
+        aggregator.add(
+            &summary(12, 12),
+            &SessionCollation::from([(1000, summary(12, 12))]),
+            &shares,
+        );
+        assert_eq!(aggregator.score(&shares), None);
     }
 
     #[test]
     fn calculate_collation_sums_the_sessions() {
-        let a = ValidatorResult {
-            collation_summary: CollatorSummary {
-                os: 2,
-                eb: 24,
-                pb: 24,
-                pt: 480,
-                ..Default::default()
-            },
+        let shares = PointsShares {
+            relay: 440,
+            paras: BTreeMap::from([(1000, 220), (1004, 220)]),
+        };
+        let summary = |eb, pb| CollatorSummary {
+            os: 1,
+            eb,
+            pb,
             ..Default::default()
         };
-        let b = ValidatorResult {
-            collation_summary: CollatorSummary {
-                os: 1,
-                eb: 12,
-                pb: 6,
-                pt: 120,
-                ..Default::default()
-            },
+        let session = |collation_summary, is_para| ValidatorResult {
+            collation_summary,
+            is_para,
             ..Default::default()
         };
-        // a session where the validator did not collate
-        let c = ValidatorResult::default();
+        // collated on asset hub, then on people, then only validated
+        let data = [
+            session(summary(24, 24), true),
+            session(summary(12, 6), true),
+            session(CollatorSummary::default(), true),
+        ];
+        let by_para = [
+            SessionCollation::from([(1000, summary(24, 24))]),
+            SessionCollation::from([(1004, summary(12, 6))]),
+            SessionCollation::default(),
+        ];
 
-        let g = calculate_collation(&[a, b, c], 4);
+        let g = calculate_collation(&data, &by_para, &shares, 4);
         assert!((g.slots_inclusion - 0.5).abs() < 1e-9);
         assert_eq!((g.produced_blocks, g.missed_blocks), (30, 6));
-        // the ratio is weighted by the age of the sessions: H = 3/4, so the oldest session, with
-        // nothing missed, weights 0.5^(4/3) of the next one, where 6 of 12 blocks were missed
-        let expected = 6.0 / (24.0 * 0.5_f64.powf(4.0 / 3.0) + 12.0);
-        assert!((g.mcr.unwrap() - expected).abs() < 1e-9);
+        let score = g.score.unwrap();
+        // asset hub missed nothing and people half, both with the same share
+        assert!((score.mcr - 0.25).abs() < 1e-9);
+        // each collating session weights a third, the newest session nothing, and it counts most
+        let w = |age| session_weight(age, 3);
+        let expected = (w(2) + w(1)) / 3.0 / (w(2) + w(1) + w(0));
+        assert!((score.weight - expected).abs() < 1e-9);
 
-        let g = calculate_collation(&[ValidatorResult::default()], 1);
-        assert_eq!(g.slots_inclusion, 0.0);
-        assert_eq!((g.produced_blocks, g.missed_blocks), (0, 0));
-        assert_eq!(g.mcr, None);
+        // sessions without any duty do not dilute the collation weight
+        let g = calculate_collation(
+            &[data[0].clone(), ValidatorResult::default()],
+            &[by_para[0].clone(), SessionCollation::default()],
+            &shares,
+            2,
+        );
+        assert!((g.score.unwrap().weight - 1.0 / 3.0).abs() < 1e-9);
+
+        // any number of expected blocks is graded
+        let g = calculate_collation(&data[1..2], &by_para[1..2], &shares, 1);
+        assert!((g.score.unwrap().mcr - 0.5).abs() < 1e-9);
+        assert_eq!((g.produced_blocks, g.missed_blocks), (6, 6));
+
+        // did not collate
+        let g = calculate_collation(&data[2..], &by_para[2..], &shares, 1);
+        assert_eq!(g.score, None);
     }
 }

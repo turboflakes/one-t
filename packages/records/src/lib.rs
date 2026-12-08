@@ -241,8 +241,8 @@ pub fn session_weight(age: u32, number_sessions: u32) -> f64 {
     if number_sessions == 0 {
         return 0.0;
     }
-    let half_life = number_sessions as f64 / 4.0;
-    0.5_f64.powf(age as f64 / half_life)
+    let half_life = f64::from(number_sessions) / 4.0;
+    0.5_f64.powf(f64::from(age) / half_life)
 }
 
 /// Weighted average of the ratios of the sessions, given as `(weight, ratio)`, none if there are none.
@@ -263,19 +263,56 @@ pub fn weighted_mcr(sessions: impl IntoIterator<Item = (f64, u32, u32)>) -> Opti
             .into_iter()
             .fold((0.0, 0.0), |(missed, expected), (weight, eb, pb)| {
                 (
-                    missed + weight * eb.saturating_sub(pb) as f64,
-                    expected + weight * eb as f64,
+                    missed + weight * f64::from(eb.saturating_sub(pb)),
+                    expected + weight * f64::from(eb),
                 )
             });
     (expected > 0.0).then(|| missed / expected)
 }
 
+/// Shares of the grades by chain, used to weight the collation of a validator.
+/// Configured in parts per 1000.
+#[derive(Debug, Clone, Default)]
+pub struct PointsShares {
+    pub relay: u32,
+    pub paras: BTreeMap<ParaId, u32>,
+}
+
+impl PointsShares {
+    /// Share of a parachain, 0 if it has none
+    pub fn para(&self, para_id: u32) -> u32 {
+        self.paras.get(&para_id).copied().unwrap_or_default()
+    }
+
+    /// Weight of the collation of a validator that collated on the given parachains: their share
+    /// of the points of the relay chain and of those parachains.
+    pub fn collation_weight(&self, para_ids: impl IntoIterator<Item = u32>) -> f64 {
+        let paras: u32 = para_ids.into_iter().map(|id| self.para(id)).sum();
+        if paras > 0 {
+            f64::from(paras) / (f64::from(self.relay) + f64::from(paras))
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Collation of a validator as part of its grade
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CollationScore {
+    // missed collation ratio
+    pub mcr: f64,
+    // weight of the collation in the grade, between 0 and 1
+    pub weight: f64,
+}
+
 /// Grade of a validator based on the missed votes ratio (`mvr`), the bitfields unavailability
-/// ratio (`bur`) and, if the validator also collated, the missed collation ratio (`mcr`).
-pub fn grade(mvr: f64, bur: f64, mcr: Option<f64>) -> Grade {
-    let ratio = match mcr {
-        Some(mcr) => 1.0_f64 - (mvr * 0.6 + bur * 0.15 + mcr * 0.25),
-        None => 1.0_f64 - (mvr * 0.75 + bur * 0.25),
+/// ratio (`bur`) and, if the validator also collated, its collation. The relay chain duties are
+/// graded the same way with or without collation, which takes its weight of the grade.
+pub fn grade(mvr: f64, bur: f64, collation: Option<CollationScore>) -> Grade {
+    let relay = 1.0_f64 - (mvr * 0.75 + bur * 0.25);
+    let ratio = match collation {
+        Some(c) => relay * (1.0 - c.weight) + (1.0 - c.mcr) * c.weight,
+        None => relay,
     };
     grade_from_ratio(ratio)
 }
@@ -2648,23 +2685,37 @@ mod tests {
     }
 
     #[test]
+    fn collation_weight_is_the_share_of_the_points_of_the_paras_collated() {
+        let shares = PointsShares {
+            relay: 440,
+            paras: BTreeMap::from([(1000, 220), (1004, 220), (1010, 120)]),
+        };
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-12;
+        assert!(close(shares.collation_weight([1000]), 22.0 / 66.0));
+        assert!(close(shares.collation_weight([1000, 1004, 1010]), 0.56));
+        assert_eq!(shares.collation_weight([]), 0.0);
+        assert_eq!(shares.collation_weight([2000]), 0.0);
+    }
+
+    #[test]
     fn grade_with_and_without_collation() {
+        let collation = |mcr| Some(CollationScore { mcr, weight: 0.25 });
         // without collation: 75% votes, 25% bitfields
         assert_eq!(grade(0.0, 0.0, None), Grade::Ap);
         assert_eq!(grade(0.04, 0.0, None), Grade::A);
         // with collation: 60% votes, 15% bitfields, 25% collation
-        assert_eq!(grade(0.0, 0.0, Some(0.0)), Grade::Ap);
-        assert_eq!(grade(0.0, 0.0, Some(0.02)), Grade::Ap);
-        assert_eq!(grade(0.0, 0.0, Some(0.03)), Grade::Ap);
-        assert_eq!(grade(0.0, 0.0, Some(0.04)), Grade::A);
-        assert_eq!(grade(0.0, 0.0, Some(0.2)), Grade::Bp);
-        assert_eq!(grade(0.05, 0.0, Some(0.0)), Grade::A);
-        assert_eq!(grade(0.1, 0.0, Some(0.0)), Grade::Bp);
-        assert_eq!(grade(0.0, 0.1, Some(0.0)), Grade::A);
+        assert_eq!(grade(0.0, 0.0, collation(0.0)), Grade::Ap);
+        assert_eq!(grade(0.0, 0.0, collation(0.02)), Grade::Ap);
+        assert_eq!(grade(0.0, 0.0, collation(0.03)), Grade::Ap);
+        assert_eq!(grade(0.0, 0.0, collation(0.04)), Grade::A);
+        assert_eq!(grade(0.0, 0.0, collation(0.2)), Grade::Bp);
+        assert_eq!(grade(0.05, 0.0, collation(0.0)), Grade::A);
+        assert_eq!(grade(0.1, 0.0, collation(0.0)), Grade::Bp);
+        assert_eq!(grade(0.0, 0.1, collation(0.0)), Grade::A);
         // a validator that missed all its collation blocks loses 25 points
-        assert_eq!(grade(0.0, 0.0, Some(1.0)), Grade::Cp);
+        assert_eq!(grade(0.0, 0.0, collation(1.0)), Grade::Cp);
         // a perfect collation does not change a grade without it, if votes are perfect
-        assert_eq!(grade(0.0, 0.0, None), grade(0.0, 0.0, Some(0.0)));
+        assert_eq!(grade(0.0, 0.0, None), grade(0.0, 0.0, collation(0.0)));
     }
 
     #[test]
