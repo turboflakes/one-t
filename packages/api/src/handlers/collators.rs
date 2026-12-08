@@ -22,7 +22,7 @@
 use crate::error::ApiError;
 use crate::{
     helpers::respond_json,
-    responses::{CollatorByStashResult, CollatorsResult, ValidatorResult},
+    responses::{CollatorByStashResult, CollatorGradeResult, CollatorsResult, ValidatorResult},
 };
 use actix_web::web::{Data, Json, Path, Query};
 use log::warn;
@@ -33,8 +33,9 @@ use onet_cache::{
 };
 use onet_config::CONFIG;
 use onet_records::{
-    collators::{CollatorKind, CollatorRecord, CollatorSessionStats, LiveSlot},
-    BlockNumber, EpochIndex, ParaId,
+    collation_grade,
+    collators::{CollatorKind, CollatorRecord, CollatorSessionStats, CollatorSummary, LiveSlot},
+    session_weight, weighted_mcr, BlockNumber, EpochIndex, Grade, ParaId,
 };
 use redis::aio::MultiplexedConnection as Connection;
 use serde::Deserialize;
@@ -148,6 +149,123 @@ pub async fn get_collator_by_stash(
     .await?;
 
     respond_json(find_collator(result, &account, &stash)?)
+}
+
+#[derive(Debug, Deserialize, Clone, PartialEq)]
+pub struct GradeParams {
+    // parachain of the collator, `ah` (asset hub), `pp` (people) or `bu` (bulletin), default `ah`
+    #[serde(default = "default_chain")]
+    chain_key: ChainKey,
+    // parachain session where the grade ends, not included, default current
+    #[serde(default = "default_index")]
+    session: Index,
+    // number of sessions graded, default 6
+    #[serde(default = "default_number_last_sessions")]
+    number_last_sessions: u32,
+}
+
+fn default_number_last_sessions() -> u32 {
+    6
+}
+
+/// Get the grade of a collator of a parachain over its last sessions
+pub async fn get_collator_grade_by_stash(
+    stash: Path<String>,
+    params: Query<GradeParams>,
+    cache: Data<RedisPool>,
+) -> Result<Json<CollatorGradeResult>, ApiError> {
+    if params.chain_key == ChainKey::RC {
+        let msg =
+            "Parameter chain_key must be equal to one of the options: [ah, pp, bu]".to_string();
+        warn!("{}", msg);
+        return Err(ApiError::BadRequest(msg));
+    }
+    let number = params.number_last_sessions;
+    if number == 0 || number > CONFIG.maximum_number_last_sessions {
+        let msg = format!(
+            "The value of parameter 'number_last_sessions' must be between 1 and {}.",
+            CONFIG.maximum_number_last_sessions
+        );
+        warn!("{}", msg);
+        return Err(ApiError::BadRequest(msg));
+    }
+    let stash = stash.into_inner();
+    let account = AccountId32::from_str(&stash)
+        .map_err(|e| ApiError::BadRequest(format!("Invalid account: {stash:?} error: {e:?}")))?;
+
+    let mut conn = get_conn(&cache).await?;
+    let conn = &mut conn as &mut Connection;
+
+    let end: EpochIndex = match &params.session {
+        Index::Num(index) => *index as EpochIndex,
+        Index::Str(index) if index != "current" => index.parse::<EpochIndex>().unwrap_or_default(),
+        _ => redis::cmd("GET")
+            .arg(CacheKey::CollatorCurrentSession(params.chain_key.clone()))
+            .query_async::<Option<EpochIndex>>(&mut *conn)
+            .await
+            .map_err(CacheError::RedisCMDError)?
+            .unwrap_or_default(),
+    };
+
+    // Note: as in the validators grade, the session where it ends is not included
+    let sessions: Vec<EpochIndex> = (end.saturating_sub(number)..end).collect();
+    let mut summaries: Vec<CollatorSummary> = Vec::new();
+    for session in sessions.iter() {
+        let serialized: Option<String> = redis::cmd("HGET")
+            .arg(CacheKey::CollatorRecord(
+                params.chain_key.clone(),
+                *session,
+                account,
+            ))
+            .arg("record")
+            .query_async(&mut *conn)
+            .await
+            .map_err(CacheError::RedisCMDError)?;
+        let summary = match serialized {
+            Some(s) => serde_json::from_str::<CollatorRecord>(&s)?.summary(),
+            None => CollatorSummary::default(),
+        };
+        summaries.push(summary);
+    }
+
+    let para_id = get_para_id(conn, &params.chain_key).await?;
+    respond_json(CollatorGradeResult {
+        address: stash,
+        chain_key: params.chain_key.to_string(),
+        para_id,
+        from_session: sessions.first().copied(),
+        to_session: sessions.last().copied(),
+        ..grade_collator(&summaries)
+    })
+}
+
+/// Grade of the collation of the sessions, one summary by session, oldest first.
+/// Note: only the fields calculated from the summaries are set.
+fn grade_collator(summaries: &[CollatorSummary]) -> CollatorGradeResult {
+    let len = summaries.len() as u32;
+    let mcr = weighted_mcr(
+        summaries
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (session_weight(len - 1 - i as u32, len), s.eb, s.pb)),
+    );
+    let mut total = CollatorSummary::default();
+    let mut collated = 0_u32;
+    for summary in summaries.iter().filter(|s| !s.is_empty()) {
+        total.add(summary);
+        collated += 1;
+    }
+    CollatorGradeResult {
+        grade: mcr.map(collation_grade).unwrap_or(Grade::NA).to_string(),
+        slots_inclusion: if len > 0 {
+            collated as f64 / len as f64
+        } else {
+            0.0
+        },
+        produced_blocks_total: total.pb,
+        missed_blocks_total: total.eb.saturating_sub(total.pb),
+        ..Default::default()
+    }
 }
 
 /// Pick a collator from the collators of a parachain session, not found if it is not one of them.
@@ -357,6 +475,25 @@ pub async fn attach_collation_live(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn collator_grade_favours_the_newest_sessions() {
+        let session = |eb, pb| CollatorSummary {
+            os: 1,
+            eb,
+            pb,
+            ..Default::default()
+        };
+        let missed_long_ago = grade_collator(&[session(12, 6), session(12, 12)]);
+        let missed_now = grade_collator(&[session(12, 12), session(12, 6)]);
+        // H = 2/4, the oldest of two sessions weights 0.25: mcr 0.1 and 0.4
+        assert_eq!(missed_long_ago.grade, "B");
+        assert_eq!(missed_now.grade, "D+");
+        assert_eq!(missed_now.missed_blocks_total, 6);
+        assert_eq!(missed_now.slots_inclusion, 1.0);
+        // no slots owned
+        assert_eq!(grade_collator(&[CollatorSummary::default()]).grade, "-");
+    }
+
     use super::*;
 
     #[test]

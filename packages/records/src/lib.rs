@@ -235,6 +235,41 @@ impl std::fmt::Display for Grade {
     }
 }
 
+/// Weight of a session in the grades, where `age` is the number of sessions back from the newest one
+/// (0 is the newest). The weight halves every quarter of the `number_sessions` graded.
+pub fn session_weight(age: u32, number_sessions: u32) -> f64 {
+    if number_sessions == 0 {
+        return 0.0;
+    }
+    let half_life = number_sessions as f64 / 4.0;
+    0.5_f64.powf(age as f64 / half_life)
+}
+
+/// Weighted average of the ratios of the sessions, given as `(weight, ratio)`, none if there are none.
+pub fn weighted_average(sessions: impl IntoIterator<Item = (f64, f64)>) -> Option<f64> {
+    let (sum, weights) = sessions
+        .into_iter()
+        .fold((0.0, 0.0), |(sum, weights), (weight, ratio)| {
+            (sum + weight * ratio, weights + weight)
+        });
+    (weights > 0.0).then(|| sum / weights)
+}
+
+/// Missed collation ratio over the sessions, given as `(weight, expected blocks, produced blocks)`:
+/// weighted missed blocks over weighted expected blocks, none if no blocks were expected.
+pub fn weighted_mcr(sessions: impl IntoIterator<Item = (f64, u32, u32)>) -> Option<f64> {
+    let (missed, expected) =
+        sessions
+            .into_iter()
+            .fold((0.0, 0.0), |(missed, expected), (weight, eb, pb)| {
+                (
+                    missed + weight * eb.saturating_sub(pb) as f64,
+                    expected + weight * eb as f64,
+                )
+            });
+    (expected > 0.0).then(|| missed / expected)
+}
+
 /// Grade of a validator based on the missed votes ratio (`mvr`), the bitfields unavailability
 /// ratio (`bur`) and, if the validator also collated, the missed collation ratio (`mcr`).
 pub fn grade(mvr: f64, bur: f64, mcr: Option<f64>) -> Grade {
@@ -2591,6 +2626,26 @@ impl SubsetStats {
 mod tests {
     use super::*;
     use std::str::FromStr;
+
+    #[test]
+    fn session_weight_halves_every_quarter_of_the_sessions() {
+        assert_eq!(session_weight(0, 96), 1.0);
+        assert!((session_weight(24, 96) - 0.5).abs() < 1e-12);
+        assert!((session_weight(48, 96) - 0.25).abs() < 1e-12);
+        // a quarter of 6 sessions is 1.5
+        assert!((session_weight(3, 6) - 0.25).abs() < 1e-12);
+    }
+
+    #[test]
+    fn weighted_ratios_favour_the_newest_sessions() {
+        let avg = weighted_average([(1.0, 0.0), (0.5, 0.3)]).unwrap();
+        assert!((avg - 0.1).abs() < 1e-12);
+        assert_eq!(weighted_average([]), None);
+        // 0 of 24 missed in the newest, 12 of 24 missed in one with half the weight
+        let mcr = weighted_mcr([(1.0, 24, 24), (0.5, 24, 12)]).unwrap();
+        assert!((mcr - 6.0 / 36.0).abs() < 1e-12);
+        assert_eq!(weighted_mcr([(1.0, 0, 0)]), None);
+    }
 
     #[test]
     fn grade_with_and_without_collation() {

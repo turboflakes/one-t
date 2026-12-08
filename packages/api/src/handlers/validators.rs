@@ -47,8 +47,8 @@ use onet_pools::{PoolId, PoolNominees};
 use onet_records::{
     collation_grade,
     collators::{CollationIndex, CollatorSummary},
-    grade, BitfieldsRecord, BlockNumber, DiscoveryRecord, EpochIndex, Grade, Subset,
-    ValidatorProfileRecord,
+    grade, session_weight, weighted_average, weighted_mcr, BitfieldsRecord, BlockNumber,
+    DiscoveryRecord, EpochIndex, Grade, Subset, ValidatorProfileRecord,
 };
 use redis::aio::MultiplexedConnection as Connection;
 use serde::{de::Deserializer, Deserialize};
@@ -139,7 +139,7 @@ pub struct Params {
     // Note: `show_preds` is deprecated, use `preds`
     #[serde(default, alias = "show_preds")]
     preds: bool,
-    // show_sessions indicates whether the list of sessions involved in the grade calculation should be retrieved or not, default false
+    // show_sessions indicates whether the range of sessions graded (from_session, to_session) should be retrieved or not in cohort and era grades, default false
     #[serde(default)]
     show_sessions: bool,
     // nominees_only indicates validators that are present on nomination pools as nominees, dafault false
@@ -1405,8 +1405,14 @@ struct CollationGrade {
     mcr: Option<f64>,
 }
 
+/// Weight of the session at the position `index` of `len` sessions, oldest first
+fn weight_at(index: usize, len: usize) -> f64 {
+    session_weight((len - 1 - index) as u32, len as u32)
+}
+
 /// Sum the collation of the sessions and calculate the missed collation ratio over them.
-/// Note: the ratio is calculated from the totals, so sessions with more blocks weight more.
+/// Note: `data` has one entry by session, oldest first. The totals are not weighted, but in the ratio
+/// the newest sessions weight more, see `session_weight`.
 fn calculate_collation(data: &[ValidatorResult], number_last_sessions: u32) -> CollationGrade {
     let mut total = CollatorSummary::default();
     let mut sessions = 0_u32;
@@ -1422,7 +1428,13 @@ fn calculate_collation(data: &[ValidatorResult], number_last_sessions: u32) -> C
         },
         produced_blocks: total.pb,
         missed_blocks: total.eb.saturating_sub(total.pb),
-        mcr: total.mcr(),
+        mcr: weighted_mcr(data.iter().enumerate().map(|(i, v)| {
+            (
+                weight_at(i, data.len()),
+                v.collation_summary.eb,
+                v.collation_summary.pb,
+            )
+        })),
     }
 }
 
@@ -1494,7 +1506,7 @@ async fn calculate_validator_grade_by_stash(
             config.maximum_number_last_sessions
         );
         warn!("{}", msg);
-        return Err(ApiError::NotFound(msg));
+        return Err(ApiError::BadRequest(msg));
     }
 
     // calculate auth_epochs and para_epochs
@@ -1533,46 +1545,52 @@ async fn calculate_validator_grade_by_stash(
             collation_slots_inclusion: collation.slots_inclusion,
             collation_produced_blocks_total: collation.produced_blocks,
             collation_missed_blocks_total: collation.missed_blocks,
-            sessions: data.iter().map(|v| v.session).collect(),
+            from_session: Some(requested_session_index - params.number_last_sessions),
+            to_session: Some(requested_session_index - 1),
             ..Default::default()
         });
     }
 
-    // calculate mvr if para_epochs > 0
-    let mvrs: Vec<f64> = data
-        .iter()
-        .filter(|v| v.is_para)
-        .map(|v| {
-            let partial = v.para_summary.explicit_votes
-                + v.para_summary.implicit_votes
-                + v.para_summary.missed_votes;
-            if partial > 0 {
-                v.para_summary.missed_votes as f64 / partial as f64
-            } else {
-                0.0_f64
-            }
-        })
-        .collect();
+    // calculate mvr if para_epochs > 0, the newest sessions weight more
+    let para_sessions = || {
+        data.iter()
+            .enumerate()
+            .filter(|(_, v)| v.is_para)
+            .map(|(i, v)| (weight_at(i, data.len()), v))
+    };
 
-    let mvr = mvrs.iter().sum::<f64>() / para_epochs as f64;
+    let mvr = weighted_average(para_sessions().map(|(weight, v)| {
+        let partial = v.para_summary.explicit_votes
+            + v.para_summary.implicit_votes
+            + v.para_summary.missed_votes;
+        let ratio = if partial > 0 {
+            v.para_summary.missed_votes as f64 / partial as f64
+        } else {
+            0.0_f64
+        };
+        (weight, ratio)
+    }))
+    .unwrap_or_default();
 
     // calculate bur if para_epochs > 0
-    let burs: Vec<f64> = data
-        .iter()
-        .filter(|v| v.is_para)
-        .filter_map(|v| v.para.get("bitfields"))
-        .filter_map(|value| serde_json::from_value::<BitfieldsRecord>(value.clone()).ok())
-        .map(|bitfields| {
-            let partial = bitfields.availability() + bitfields.unavailability();
-            if partial > 0 {
-                bitfields.unavailability() as f64 / partial as f64
-            } else {
-                0.0_f64
-            }
-        })
-        .collect();
-
-    let bur = burs.iter().sum::<f64>() / para_epochs as f64;
+    // Note: a para session without bitfields counts as fully available
+    let bur = weighted_average(para_sessions().map(|(weight, v)| {
+        let ratio = v
+            .para
+            .get("bitfields")
+            .and_then(|value| serde_json::from_value::<BitfieldsRecord>(value.clone()).ok())
+            .map(|bitfields| {
+                let partial = bitfields.availability() + bitfields.unavailability();
+                if partial > 0 {
+                    bitfields.unavailability() as f64 / partial as f64
+                } else {
+                    0.0_f64
+                }
+            })
+            .unwrap_or_default();
+        (weight, ratio)
+    }))
+    .unwrap_or_default();
 
     if params.summary {
         return Ok(ValidatorGradeResult {
@@ -1654,7 +1672,8 @@ async fn calculate_validator_grade_by_stash(
         collation_slots_inclusion: collation.slots_inclusion,
         collation_produced_blocks_total: collation.produced_blocks,
         collation_missed_blocks_total: collation.missed_blocks,
-        sessions: data.iter().map(|v| v.session).collect(),
+        from_session: Some(requested_session_index - params.number_last_sessions),
+        to_session: Some(requested_session_index - 1),
         ..Default::default()
     })
 }
@@ -1696,9 +1715,10 @@ pub async fn get_cohort_validators_grades(
         let mut tmp =
             calculate_validator_grade_by_stash(stash.to_string(), params.clone(), cache.clone())
                 .await?;
-        // Note: sessions are empty by default
+        // Note: the range of sessions is not set by default
         if !params.show_sessions {
-            tmp.sessions = vec![];
+            tmp.from_session = None;
+            tmp.to_session = None;
         }
         data.push(tmp);
     }
@@ -1773,9 +1793,10 @@ pub async fn get_era_validators_grades(
         let mut tmp =
             calculate_validator_grade_by_stash(stash.to_string(), params.clone(), cache.clone())
                 .await?;
-        // Note: sessions are empty by default
+        // Note: the range of sessions is not set by default
         if !params.show_sessions {
-            tmp.sessions = vec![];
+            tmp.from_session = None;
+            tmp.to_session = None;
         }
         data.push(tmp);
     }
@@ -1972,8 +1993,10 @@ mod grade_tests {
         let g = calculate_collation(&[a, b, c], 4);
         assert!((g.slots_inclusion - 0.5).abs() < 1e-9);
         assert_eq!((g.produced_blocks, g.missed_blocks), (30, 6));
-        // 6 of 36 blocks were missed
-        assert!((g.mcr.unwrap() - 6.0 / 36.0).abs() < 1e-9);
+        // the ratio is weighted by the age of the sessions: H = 3/4, so the oldest session, with
+        // nothing missed, weights 0.5^(4/3) of the next one, where 6 of 12 blocks were missed
+        let expected = 6.0 / (24.0 * 0.5_f64.powf(4.0 / 3.0) + 12.0);
+        assert!((g.mcr.unwrap() - expected).abs() < 1e-9);
 
         let g = calculate_collation(&[ValidatorResult::default()], 1);
         assert_eq!(g.slots_inclusion, 0.0);
