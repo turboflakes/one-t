@@ -153,6 +153,17 @@ pub struct CollatorProfileRecord {
     pub stash: SS58,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<Identity>,
+    // parachains where the account is a permissionless candidate, with its deposit
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidacy: Vec<Candidacy>,
+}
+
+/// Permissionless candidacy of an account to collate on a parachain
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Candidacy {
+    pub pid: ParaId,
+    // candidacy deposit, in planck
+    pub deposit: u128,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

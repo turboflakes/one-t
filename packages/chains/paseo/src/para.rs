@@ -76,17 +76,25 @@ pub async fn fetch_block_author(
     Ok((!collators.is_empty()).then(|| collators[(slot % collators.len() as u64) as usize].0))
 }
 
-/// Accounts of the collators of the current session of a parachain.
+/// Accounts of the collators of the current session of a parachain and the permissionless
+/// candidates, selected or not, with their deposits.
+#[allow(clippy::type_complexity)]
 pub async fn fetch_current_collators(
     chain: &ChainClient,
     runtime: SupportedParasRuntime,
-) -> Result<Vec<AccountId32>, OnetError> {
+) -> Result<(Vec<AccountId32>, Vec<(AccountId32, u128)>), OnetError> {
     let at = chain.client.at_current_block().await?;
-    Ok(fetch_collators(runtime, &at)
+    let collators = fetch_collators(runtime, &at)
         .await?
         .into_iter()
         .map(|(account, _)| account)
-        .collect())
+        .collect();
+    let candidates = match runtime {
+        SupportedParasRuntime::AssetHubPaseo => asset_hub::fetch_candidate_deposits(&at).await?,
+        SupportedParasRuntime::PeoplePaseo => people::fetch_candidate_deposits(&at).await?,
+        _ => return Err(unsupported(runtime)),
+    };
+    Ok((collators, candidates))
 }
 
 /// Follow every parachain block from the last processed one up to the given head.

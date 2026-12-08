@@ -119,6 +119,24 @@ pub async fn fetch_candidates(
         .unwrap_or_default())
 }
 
+/// Fetch the permissionless collator candidates and their deposits, at an already resolved block.
+pub async fn fetch_candidate_deposits(
+    at: &OnlineClientAtBlock<PolkadotConfig>,
+) -> Result<Vec<(AccountId32, u128)>, OnetError> {
+    let addr = bulletin_runtime::storage()
+        .collator_selection()
+        .candidate_list();
+
+    Ok(at
+        .storage()
+        .try_fetch(addr, ())
+        .await?
+        .map(|v| v.decode())
+        .transpose()?
+        .map(|BoundedVec(v)| v.into_iter().map(|c| (c.who, c.deposit)).collect())
+        .unwrap_or_default())
+}
+
 /// Fetch the validators drawn to collate, at an already resolved block.
 /// Note: the runtime does not have the `ValidatorCollators` pallet yet, so there are no types to
 /// read and no validators are drawn. Once it has, update the metadata and read `DrawnCollators`

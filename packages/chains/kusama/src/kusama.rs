@@ -76,9 +76,10 @@ use onet_pools::{
 };
 
 use onet_records::{
-    collators::CollatorProfileRecord, AuthorityIndex, AuthorityRecord, BlockNumber,
-    DiscoveryRecord, EpochIndex, EpochKey, EraIndex, NetworkSessionStats, ParaId, ParaRecord,
-    ParaStats, Points, Records, Subscribers, Subset, SubsetStats, ValidatorProfileRecord,
+    collators::{Candidacy, CollatorProfileRecord},
+    AuthorityIndex, AuthorityRecord, BlockNumber, DiscoveryRecord, EpochIndex, EpochKey, EraIndex,
+    NetworkSessionStats, ParaId, ParaRecord, ParaStats, Points, Records, Subscribers, Subset,
+    SubsetStats, ValidatorProfileRecord,
 };
 use onet_report::{
     group_by_points, position, Callout, Metadata as ReportMetadata, Network, RawData, RawDataGroup,
@@ -3028,13 +3029,13 @@ pub async fn try_run_cache_session_stats_records(
 }
 
 /// Cache the profile, with the identity from the people chain, of the collators of the current
-/// session of every parachain.
+/// session of every parachain and of the permissionless candidates, selected or not.
 async fn cache_collator_profiles(
     onet: &Onet,
     cache: &mut Connection,
     at_people: &OnlineClientAtBlock<PolkadotConfig>,
 ) -> Result<(), OnetError> {
-    let mut accounts: Vec<AccountId32> = Vec::new();
+    let mut accounts: BTreeMap<[u8; 32], Vec<Candidacy>> = BTreeMap::new();
     for (chain, runtime) in [
         (
             Some(onet.asset_hub()),
@@ -3044,18 +3045,28 @@ async fn cache_collator_profiles(
     ] {
         let Some(chain) = chain else { continue };
         match fetch_current_collators(chain, runtime).await {
-            Ok(collators) => accounts.extend(collators),
+            Ok((collators, candidates)) => {
+                for account in collators {
+                    accounts.entry(account.0).or_default();
+                }
+                for (account, deposit) in candidates {
+                    accounts.entry(account.0).or_default().push(Candidacy {
+                        pid: runtime.para_id(),
+                        deposit,
+                    });
+                }
+            }
             Err(e) => warn!("{runtime}: collators not fetched: {e:?}"),
         }
     }
-    // Note: the same account usually collates on more than one parachain
-    accounts.sort_by_key(|a| a.0);
-    accounts.dedup();
 
-    for account in accounts {
+    // Note: the same account usually collates on more than one parachain, so it has a single profile
+    for (key, candidacy) in accounts {
+        let account = AccountId32(key);
         let profile = CollatorProfileRecord {
             stash: account.to_string(),
             identity: get_identity(at_people, &account, None).await?,
+            candidacy,
         };
         cache_collator_profile(cache, account, &profile).await?;
     }
