@@ -77,6 +77,19 @@ pub async fn fetch_block_author(
     Ok((!collators.is_empty()).then(|| collators[(slot % collators.len() as u64) as usize].0))
 }
 
+/// Accounts of the collators of the current session of a parachain.
+pub async fn fetch_current_collators(
+    chain: &ChainClient,
+    runtime: SupportedParasRuntime,
+) -> Result<Vec<AccountId32>, OnetError> {
+    let at = chain.client.at_current_block().await?;
+    Ok(fetch_collators(runtime, &at)
+        .await?
+        .into_iter()
+        .map(|(account, _)| account)
+        .collect())
+}
+
 /// Follow every parachain block from the last processed one up to the given head.
 /// Blocks are processed oldest first.
 #[allow(clippy::too_many_arguments)]

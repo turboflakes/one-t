@@ -34,7 +34,10 @@ use onet_cache::{
 use onet_config::CONFIG;
 use onet_records::{
     collation_grade,
-    collators::{CollatorKind, CollatorRecord, CollatorSessionStats, CollatorSummary, LiveSlot},
+    collators::{
+        CollatorKind, CollatorProfileRecord, CollatorRecord, CollatorSessionStats, CollatorSummary,
+        LiveSlot,
+    },
     session_weight, weighted_mcr, BlockNumber, EpochIndex, Grade, ParaId,
 };
 use redis::aio::MultiplexedConnection as Connection;
@@ -266,6 +269,30 @@ fn grade_collator(summaries: &[CollatorSummary]) -> CollatorGradeResult {
         missed_blocks_total: total.eb.saturating_sub(total.pb),
         ..Default::default()
     }
+}
+
+/// Get the profile of a collator by stash
+pub async fn get_collator_profile_by_stash(
+    stash: Path<String>,
+    cache: Data<RedisPool>,
+) -> Result<Json<CollatorProfileRecord>, ApiError> {
+    let stash = stash.into_inner();
+    let account = AccountId32::from_str(&stash)
+        .map_err(|e| ApiError::BadRequest(format!("Invalid account: {stash:?} error: {e:?}")))?;
+
+    let mut conn = get_conn(&cache).await?;
+    let serialized: String = redis::cmd("GET")
+        .arg(CacheKey::CollatorProfileByAccount(account))
+        .query_async::<Option<String>>(&mut conn as &mut Connection)
+        .await
+        .map_err(CacheError::RedisCMDError)?
+        .ok_or_else(|| {
+            let msg = format!("Profile for collator address {account} was not found.");
+            warn!("{}", msg);
+            ApiError::NotFound(msg)
+        })?;
+
+    respond_json(serde_json::from_str(&serialized)?)
 }
 
 /// Pick a collator from the collators of a parachain session, not found if it is not one of them.

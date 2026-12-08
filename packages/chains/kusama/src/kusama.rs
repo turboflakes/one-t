@@ -45,11 +45,11 @@ use onet_asset_hub_kusama::{
     fetch_relay_parent_block_number, fetch_total_issuance, AssetHubCall, NominationPoolsCall,
 };
 use onet_cache::{
-    cache_best_block, cache_block_author, cache_board_limits_at_session, cache_collator_records,
-    cache_finalized_block, cache_network_stats_at_session, cache_nomination_pool,
-    cache_nomination_pool_nominees, cache_nomination_pool_stats, cache_para_id, cache_records,
-    cache_records_at_new_session, cache_validator_profile, cache_validator_profile_only,
-    cache_waiting_validator, rehydrate_collator_records,
+    cache_best_block, cache_block_author, cache_board_limits_at_session, cache_collator_profile,
+    cache_collator_records, cache_finalized_block, cache_network_stats_at_session,
+    cache_nomination_pool, cache_nomination_pool_nominees, cache_nomination_pool_stats,
+    cache_para_id, cache_records, cache_records_at_new_session, cache_validator_profile,
+    cache_validator_profile_only, cache_waiting_validator, rehydrate_collator_records,
 };
 use onet_cache::{
     error::CacheError,
@@ -76,9 +76,9 @@ use onet_pools::{
 };
 
 use onet_records::{
-    AuthorityIndex, AuthorityRecord, BlockNumber, DiscoveryRecord, EpochIndex, EpochKey, EraIndex,
-    NetworkSessionStats, ParaId, ParaRecord, ParaStats, Points, Records, Subscribers, Subset,
-    SubsetStats, ValidatorProfileRecord,
+    collators::CollatorProfileRecord, AuthorityIndex, AuthorityRecord, BlockNumber,
+    DiscoveryRecord, EpochIndex, EpochKey, EraIndex, NetworkSessionStats, ParaId, ParaRecord,
+    ParaStats, Points, Records, Subscribers, Subset, SubsetStats, ValidatorProfileRecord,
 };
 use onet_report::{
     group_by_points, position, Callout, Metadata as ReportMetadata, Network, RawData, RawDataGroup,
@@ -118,7 +118,7 @@ use subxt_signer::sr25519::Keypair;
 pub mod relay_runtime {}
 
 use crate::custom_types::PreDigest;
-use crate::para::{aura_slot, fetch_block_author, process_para_block};
+use crate::para::{aura_slot, fetch_block_author, fetch_current_collators, process_para_block};
 use onet_chains::SupportedParasRuntime;
 
 use relay_runtime::{
@@ -3027,6 +3027,41 @@ pub async fn try_run_cache_session_stats_records(
     Ok(())
 }
 
+/// Cache the profile, with the identity from the people chain, of the collators of the current
+/// session of every parachain.
+async fn cache_collator_profiles(
+    onet: &Onet,
+    cache: &mut Connection,
+    at_people: &OnlineClientAtBlock<PolkadotConfig>,
+) -> Result<(), OnetError> {
+    let mut accounts: Vec<AccountId32> = Vec::new();
+    for (chain, runtime) in [
+        (
+            Some(onet.asset_hub()),
+            SupportedParasRuntime::AssetHubKusama,
+        ),
+        (Some(onet.people()), SupportedParasRuntime::PeopleKusama),
+    ] {
+        let Some(chain) = chain else { continue };
+        match fetch_current_collators(chain, runtime).await {
+            Ok(collators) => accounts.extend(collators),
+            Err(e) => warn!("{runtime}: collators not fetched: {e:?}"),
+        }
+    }
+    // Note: the same account usually collates on more than one parachain
+    accounts.sort_by_key(|a| a.0);
+    accounts.dedup();
+
+    for account in accounts {
+        let profile = CollatorProfileRecord {
+            stash: account.to_string(),
+            identity: get_identity(at_people, &account, None).await?,
+        };
+        cache_collator_profile(cache, account, &profile).await?;
+    }
+    Ok(())
+}
+
 /// ---
 /// cache all validators profile and snapshot session stats at the last block of the session
 pub async fn cache_session_stats_records(
@@ -3144,6 +3179,12 @@ pub async fn cache_session_stats_records(
             .await?;
 
         validators.push(profile);
+    }
+
+    // cache the profile of every collator
+    // Note: it must not stop the caching of the validators and session stats
+    if let Err(e) = cache_collator_profiles(&onet, &mut cache, &at_people).await {
+        error!("cache_collator_profiles error: {:?}", e);
     }
 
     // track chilled nodes by checking if a session authority is no longer part of the validator list

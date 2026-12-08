@@ -198,6 +198,7 @@ pub enum CacheKey {
     CollatorStatsByEpoch(EpochIndex),
     CollatorLastBlock(ChainKey),
     CollatorLiveSlot(ChainKey),
+    CollatorProfileByAccount(AccountId32),
     // Events
     Event(ChainKey, Index),
     // NominationPools
@@ -302,6 +303,7 @@ impl std::fmt::Display for CacheKey {
             Self::CollatorStatsByEpoch(epoch_index) => write!(f, "cse:{}", epoch_index),
             Self::CollatorLastBlock(chain) => write!(f, "cl:{}", chain),
             Self::CollatorLiveSlot(chain) => write!(f, "cls:{}", chain),
+            Self::CollatorProfileByAccount(account) => write!(f, "colp:{}", account),
             Self::LastAuthoredBlock(chain) => write!(f, "lab:{}", chain),
             Self::ParaId(chain) => write!(f, "pid:{}", chain),
             Self::Event(chain, block_index) => {

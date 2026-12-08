@@ -19,7 +19,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-use crate::{BlockNumber, EpochIndex, EraIndex, ParaId, SS58};
+use crate::{BlockNumber, EpochIndex, EraIndex, Identity, ParaId, SS58};
 use log::warn;
 use serde::{Deserialize, Serialize};
 use subxt::utils::AccountId32;
@@ -145,6 +145,14 @@ impl CollationIndex {
         }
         list.sort_by_key(|c| c.para_id);
     }
+}
+
+/// Profile of a collator, any account collating on a parachain
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CollatorProfileRecord {
+    pub stash: SS58,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<Identity>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
