@@ -23,8 +23,8 @@ use onet_cache::types::ChainKey;
 use onet_pools::{Pool, PoolCounter, PoolNominees, PoolNomineesStats, PoolState, PoolStats, Roles};
 use onet_records::{
     collators::{
-        CollationIndex, CollatorKind, CollatorKindCounter, CollatorRecord, CollatorSessionStats,
-        CollatorSummary, LiveSlot, SlotIndex,
+        CollationIndex, CollatorKind, CollatorKindCounter, CollatorProfileRecord, CollatorRecord,
+        CollatorSessionStats, CollatorSummary, LiveSlot, SlotIndex,
     },
     AuthorityIndex, AuthorityRecord, BlockNumber, DiscoveryRecord, EpochIndex, EraIndex,
     NetworkSessionStats, ParaId, ParaStats, ParachainRecord, ProfilePrediction, SessionStats,
@@ -1011,6 +1011,9 @@ pub struct CollatorResult {
     // parachain session of the collator, only set in the history of a collator
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session: Option<EpochIndex>,
+    // identity and candidacy of the collator, only if requested and cached
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<CollatorProfileRecord>,
     // position of the collator in the parachain session collators
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cix: Option<u32>,
@@ -1035,6 +1038,7 @@ impl CollatorResult {
     ) -> Self {
         Self {
             address: record.address().clone(),
+            profile: None,
             session: None,
             cix: record.cix(),
             summary: record.summary(),

@@ -91,6 +91,9 @@ pub struct Params {
     // It can not be higher than `ONET_MAXIMUM_NUMBER_LAST_SESSIONS`
     #[serde(default)]
     number_last_sessions: Option<u32>,
+    // profile indicates whether the profile (identity and candidacy) of each collator should be retrieved or not, default false
+    #[serde(default)]
+    profile: bool,
 }
 
 fn default_chain() -> ChainKey {
@@ -116,8 +119,11 @@ pub async fn get_collators(
     let mut conn = get_conn(&cache).await?;
     match (&params.address, params.number_last_sessions) {
         (Some(address), _) => {
-            let result =
+            let mut result =
                 get_collator_history(&mut conn as &mut Connection, &params, address).await?;
+            if params.profile {
+                attach_profiles(&mut conn as &mut Connection, &mut result).await?;
+            }
             return respond_json(result);
         }
         (None, Some(_)) => {
@@ -143,6 +149,10 @@ pub async fn get_collators(
     }
     if let Some(kind) = params.kind {
         result.retain_kind(kind);
+    }
+    // Note: after the kind filter, so only the profiles being returned are read
+    if params.profile {
+        attach_profiles(&mut conn as &mut Connection, &mut result).await?;
     }
 
     respond_json(result)
@@ -249,7 +259,44 @@ pub async fn get_collator_by_stash(
     )
     .await?;
 
-    respond_json(find_collator(result, &account, &stash)?)
+    let mut found = find_collator(result, &account, &stash)?;
+    if params.profile {
+        found.collator.profile =
+            get_collator_profile(&mut conn as &mut Connection, &account).await?;
+    }
+    respond_json(found)
+}
+
+/// Profile of a collator, none if it is not cached.
+async fn get_collator_profile(
+    conn: &mut Connection,
+    account: &AccountId32,
+) -> Result<Option<CollatorProfileRecord>, ApiError> {
+    let serialized: Option<String> = redis::cmd("GET")
+        .arg(CacheKey::CollatorProfileByAccount(*account))
+        .query_async(&mut *conn)
+        .await
+        .map_err(CacheError::RedisCMDError)?;
+    Ok(serialized.and_then(|s| serde_json::from_str(&s).ok()))
+}
+
+/// Set the profile on the collators of the result, the same profile is read once by collator.
+async fn attach_profiles(
+    conn: &mut Connection,
+    result: &mut CollatorsResult,
+) -> Result<(), ApiError> {
+    let mut profiles: BTreeMap<String, Option<CollatorProfileRecord>> = BTreeMap::new();
+    for collator in result.data.iter_mut().flatten() {
+        if !profiles.contains_key(&collator.address) {
+            let profile = match AccountId32::from_str(&collator.address) {
+                Ok(account) => get_collator_profile(conn, &account).await?,
+                Err(_) => None,
+            };
+            profiles.insert(collator.address.clone(), profile);
+        }
+        collator.profile = profiles[&collator.address].clone();
+    }
+    Ok(())
 }
 
 #[derive(Debug, Deserialize, Clone, PartialEq)]
