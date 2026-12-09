@@ -377,7 +377,7 @@ impl CollatorRecord {
             os: self.owned_slots,
             eb: self.expected_blocks,
             pb: self.produced_blocks,
-            pt: self.points,
+            pt: self.points(),
             ms: self.missed_slots.len() as u32,
         }
     }
@@ -427,7 +427,10 @@ impl CollatorRecord {
         self.owned_slots += 1;
         self.expected_blocks += expected_blocks;
         self.produced_blocks += blocks.len() as u32;
-        self.points += blocks.len() as u32 * points_per_block;
+        // Note: only validators earn era points, the other collators produce blocks for free
+        if self.earns_points() {
+            self.points += blocks.len() as u32 * points_per_block;
+        }
         self.produced_block_numbers.extend_from_slice(blocks);
         if blocks.is_empty() {
             self.missed_slots.push(slot);
@@ -452,9 +455,19 @@ impl CollatorRecord {
         self.produced_blocks
     }
 
+    /// Only the collators that are validators earn era points
+    pub fn earns_points(&self) -> bool {
+        self.kind == Some(CollatorKind::Validator)
+    }
+
     /// Era points earned by the produced blocks
+    /// Note: records cached before only validators earned points can have points of other collators
     pub fn points(&self) -> u32 {
-        self.points
+        if self.earns_points() {
+            self.points
+        } else {
+            0
+        }
     }
 
     pub fn produced_block_numbers(&self) -> &[BlockNumber] {
@@ -584,17 +597,19 @@ impl ParaSlots {
     /// Slot the parachain is currently in, the one of the last block followed
     pub fn live_slot(&self) -> Option<LiveSlot> {
         let open = self.open_slot.as_ref()?;
-        let cix = open.owner.and_then(|owner| {
-            self.collators
-                .iter()
-                .position(|(c, _)| *c == owner)
-                .map(|i| i as u32)
-        });
+        let position = open
+            .owner
+            .and_then(|owner| self.collators.iter().position(|(c, _)| *c == owner));
+        let earns_points = position.is_some_and(|i| self.collators[i].1 == CollatorKind::Validator);
         Some(LiveSlot {
             slot: open.slot,
-            cix,
+            cix: position.map(|i| i as u32),
             owner: open.owner.map(|owner| owner.to_string()),
-            pt: open.blocks.len() as u32 * self.points_per_block,
+            pt: if earns_points {
+                open.blocks.len() as u32 * self.points_per_block
+            } else {
+                0
+            },
             ab: open.blocks.clone(),
         })
     }
@@ -895,6 +910,11 @@ mod tests {
             (Some(5), Some(1), Some(20))
         );
         assert_eq!((other.slot, other.pb, other.pt), (None, None, None));
+
+        // slot 6 belongs to the invulnerable, which earns no points
+        t.on_block(4, 6, None);
+        let live = t.live_slot().unwrap();
+        assert_eq!((live.cix, live.blocks(), live.pt), (Some(0), 1, 0));
     }
 
     #[test]
@@ -933,6 +953,26 @@ mod tests {
         assert_eq!(CollatorKind::from_code("V"), Some(CollatorKind::Validator));
         assert_eq!(CollatorKind::from_code("v"), Some(CollatorKind::Validator));
         assert_eq!(CollatorKind::from_code("ah"), None);
+    }
+
+    #[test]
+    fn only_validators_earn_points() {
+        let mut validator = CollatorRecord::new("v".to_string(), CollatorKind::Validator);
+        validator.add_slot(4, &[1, 2], 2, 20, false);
+        assert_eq!((validator.points(), validator.summary().pt), (40, 40));
+        for kind in [
+            CollatorKind::Invulnerable,
+            CollatorKind::Permissionless,
+            CollatorKind::Unknown,
+        ] {
+            let mut other = CollatorRecord::new("o".to_string(), kind);
+            other.add_slot(4, &[1, 2], 2, 20, false);
+            assert_eq!(other.summary().pb, 2);
+            assert_eq!((other.points(), other.summary().pt), (0, 0));
+        }
+        let mut cached = CollatorRecord::new("i".to_string(), CollatorKind::Invulnerable);
+        cached.points = 40;
+        assert_eq!((cached.points(), cached.summary().pt), (0, 0));
     }
 
     #[test]
