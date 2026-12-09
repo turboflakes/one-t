@@ -37,6 +37,8 @@ use onet_records::{
 };
 use redis::aio::MultiplexedConnection as Connection;
 use serde::{Deserialize, Serialize};
+use std::str::FromStr;
+use subxt::utils::AccountId32;
 
 /// Max number of sessions looked back to find the slots requested
 const MAX_SESSIONS: EpochIndex = 6;
@@ -47,8 +49,12 @@ pub struct Params {
     #[serde(default = "default_chain")]
     chain_key: ChainKey,
     // number of the last closed slots to be retrieved, default 100
+    // Note: with `owner` it is the number of the last slots owned by the account
     #[serde(default = "default_number_last_slots")]
     number_last_slots: u32,
+    // only the slots owned by this account, default all
+    #[serde(default)]
+    owner: Option<String>,
 }
 
 fn default_chain() -> ChainKey {
@@ -145,6 +151,17 @@ pub async fn get_slots(
         warn!("{}", msg);
         return Err(ApiError::BadRequest(msg));
     }
+    // Note: the account is written back to the format of the slot owners
+    let owner = params
+        .owner
+        .as_deref()
+        .map(|owner| {
+            AccountId32::from_str(owner)
+                .map(|account| account.to_string())
+                .map_err(|e| ApiError::BadRequest(format!("Invalid owner: {owner:?} error: {e:?}")))
+        })
+        .transpose()?;
+
     let mut conn = get_conn(&cache).await?;
     let conn = &mut conn as &mut Connection;
 
@@ -161,7 +178,7 @@ pub async fn get_slots(
         let mut session = current;
         while slots.len() < number && current - session < MAX_SESSIONS {
             let records = get_collator_records(conn, &params.chain_key, session).await?;
-            slots.extend(session_slots(session, &records));
+            slots.extend(owned_by(session_slots(session, &records), owner.as_deref()));
             if session == 0 {
                 break;
             }
@@ -236,6 +253,14 @@ pub fn session_slots(session: EpochIndex, records: &[CollatorRecord]) -> Vec<Slo
     slots
 }
 
+/// Keep only the slots owned by the account, all if there is none.
+fn owned_by(mut slots: Vec<SlotResult>, owner: Option<&str>) -> Vec<SlotResult> {
+    if let Some(owner) = owner {
+        slots.retain(|s| s.owner == owner);
+    }
+    slots
+}
+
 /// Keep the last `number` slots, ordered by slot index.
 fn last_slots(mut slots: Vec<SlotResult>, number: usize) -> Vec<SlotResult> {
     slots.sort_by_key(|s| s.ix);
@@ -257,6 +282,17 @@ mod tests {
             pt: 40,
             is_short: false,
         }
+    }
+
+    #[test]
+    fn slots_are_kept_by_owner() {
+        let mut other = slot(11, 1, 1);
+        other.owner = "5Fhe".into();
+        let slots = vec![slot(10, 1, 0), other, slot(12, 1, 0)];
+        assert_eq!(owned_by(slots.clone(), None).len(), 3);
+        let owned = owned_by(slots.clone(), Some("5Grw"));
+        assert_eq!(owned.iter().map(|s| s.ix).collect::<Vec<_>>(), [10, 12]);
+        assert!(owned_by(slots, Some("5Unknown")).is_empty());
     }
 
     #[test]
