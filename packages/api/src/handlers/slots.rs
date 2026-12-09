@@ -31,6 +31,7 @@ use onet_cache::{
     provider::{get_conn, RedisPool},
     types::{CacheKey, ChainKey},
 };
+use onet_config::CONFIG;
 use onet_records::{
     collators::{CollatorRecord, LiveSlot, SlotIndex},
     BlockNumber, EpochIndex, SS58,
@@ -40,16 +41,15 @@ use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 use subxt::utils::AccountId32;
 
-/// Max number of sessions looked back to find the slots requested
-const MAX_SESSIONS: EpochIndex = 6;
-
 #[derive(Debug, Deserialize, Clone, PartialEq)]
 pub struct Params {
     // parachain of the slots, `ah` (asset hub), `pp` (people) or `bu` (bulletin), default `ah`
     #[serde(default = "default_chain")]
     chain_key: ChainKey,
     // number of the last closed slots to be retrieved, default 100
-    // Note: with `owner` it is the number of the last slots owned by the account
+    // Note: with `owner` it is the number of the last slots owned by the account.
+    // It can not be higher than `ONET_MAXIMUM_NUMBER_LAST_SLOTS`, and the sessions looked back
+    // are limited by `ONET_MAXIMUM_SLOTS_LOOKBACK_SESSIONS`, so fewer slots can be retrieved
     #[serde(default = "default_number_last_slots")]
     number_last_slots: u32,
     // only the slots owned by this account, default all
@@ -151,6 +151,15 @@ pub async fn get_slots(
         warn!("{}", msg);
         return Err(ApiError::BadRequest(msg));
     }
+    let number = params.number_last_slots;
+    if number == 0 || number > CONFIG.maximum_number_last_slots {
+        let msg = format!(
+            "The value of parameter 'number_last_slots' must be between 1 and {}.",
+            CONFIG.maximum_number_last_slots
+        );
+        warn!("{}", msg);
+        return Err(ApiError::BadRequest(msg));
+    }
     // Note: the account is written back to the format of the slot owners
     let owner = params
         .owner
@@ -172,11 +181,11 @@ pub async fn get_slots(
         .map_err(CacheError::RedisCMDError)?;
 
     let mut slots: Vec<SlotResult> = Vec::new();
-    let number = params.number_last_slots as usize;
+    let number = number as usize;
     if let Some(current) = current {
         // Note: sessions are read from the current one backwards until enough slots are found
         let mut session = current;
-        while slots.len() < number && current - session < MAX_SESSIONS {
+        while slots.len() < number && current - session < CONFIG.maximum_slots_lookback_sessions {
             let records = get_collator_records(conn, &params.chain_key, session).await?;
             slots.extend(owned_by(session_slots(session, &records), owner.as_deref()));
             if session == 0 {

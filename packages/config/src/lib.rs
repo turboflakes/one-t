@@ -101,6 +101,11 @@ fn default_maximum_number_last_sessions() -> u32 {
     192
 }
 
+/// provides default value for maximum_number_last_slots if ONET_MAXIMUM_NUMBER_LAST_SLOTS env var is not set
+fn default_maximum_number_last_slots() -> u32 {
+    192
+}
+
 /// provides default value for maximum_reports if ONET_MAXIMUM_REPORTS env var is not set
 fn default_maximum_reports() -> u32 {
     6
@@ -311,6 +316,12 @@ fn default_bulletin_points_share() -> u32 {
     120
 }
 
+/// provides default value for maximum_slots_lookback_sessions if ONET_MAXIMUM_SLOTS_LOOKBACK_SESSIONS env var
+/// is not set. It is the number of sessions, the current one included, looked back to find the slots requested
+fn default_maximum_slots_lookback_sessions() -> u32 {
+    12
+}
+
 /// provides default value for minimum_collation_expected_blocks if ONET_MINIMUM_COLLATION_EXPECTED_BLOCKS
 /// env var is not set. It is the minimum blocks a validator must be expected to produce, over the
 /// requested sessions, for its collation to be part of the performance score (two slots of 12 blocks)
@@ -370,6 +381,10 @@ pub struct Config {
     pub maximum_history_eras: u32,
     #[serde(default = "default_maximum_number_last_sessions")]
     pub maximum_number_last_sessions: u32,
+    #[serde(default = "default_maximum_number_last_slots")]
+    pub maximum_number_last_slots: u32,
+    #[serde(default = "default_maximum_slots_lookback_sessions")]
+    pub maximum_slots_lookback_sessions: u32,
     #[serde(default = "default_relay_points_share")]
     pub relay_points_share: u32,
     #[serde(default = "default_asset_hub_points_share")]
