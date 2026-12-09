@@ -1008,6 +1008,9 @@ pub struct ValidatorsResult {
 #[derive(Debug, Serialize, Default)]
 pub struct CollatorResult {
     pub address: String,
+    // parachain session of the collator, only set in the history of a collator
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<EpochIndex>,
     // position of the collator in the parachain session collators
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cix: Option<u32>,
@@ -1022,6 +1025,24 @@ pub struct CollatorResult {
     // missed slot numbers, only if requested (empty if none was missed)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub msl: Option<Vec<SlotIndex>>,
+}
+
+impl CollatorResult {
+    pub fn from_record(
+        record: &CollatorRecord,
+        show_block_numbers: bool,
+        show_missed_slots: bool,
+    ) -> Self {
+        Self {
+            address: record.address().clone(),
+            session: None,
+            cix: record.cix(),
+            summary: record.summary(),
+            lab: None,
+            ab: show_block_numbers.then(|| record.produced_block_numbers().to_vec()),
+            msl: show_missed_slots.then(|| record.missed_slots().to_vec()),
+        }
+    }
 }
 
 /// Slot a parachain is in right now, which changes with every block
@@ -1068,7 +1089,9 @@ pub struct CollatorByStashResult {
 pub struct CollatorsResult {
     pub chain_key: String,
     pub para_id: ParaId,
-    pub session: EpochIndex,
+    // parachain session, not set in the history of a collator where each entry has its own
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<EpochIndex>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub slot: Option<LiveSlot>,
     #[serde(skip_serializing_if = "CollatorSessionStats::is_empty")]
@@ -1114,20 +1137,13 @@ impl CollatorsResult {
     ) -> Self {
         let mut data: Vec<CollatorResult> = records
             .iter()
-            .map(|r| CollatorResult {
-                address: r.address().clone(),
-                cix: r.cix(),
-                summary: r.summary(),
-                lab: None,
-                ab: show_block_numbers.then(|| r.produced_block_numbers().to_vec()),
-                msl: show_missed_slots.then(|| r.missed_slots().to_vec()),
-            })
+            .map(|r| CollatorResult::from_record(r, show_block_numbers, show_missed_slots))
             .collect();
         data.sort_by(|a, b| a.address.cmp(&b.address));
         Self {
             chain_key,
             para_id,
-            session,
+            session: Some(session),
             slot: None,
             stats,
             kind_counter: None,
@@ -1463,6 +1479,40 @@ mod collator_tests {
         assert!(!off.contains("\"ab\"") && !off.contains("msl") && !off.contains("slots"));
         let on = serde_json::to_string(&new(vec![r], true, true)).unwrap();
         assert!(on.contains(r#""ab":[1,2]"#) && on.contains(r#""msl":[]"#));
+    }
+
+    #[test]
+    fn collator_result_has_the_session_only_in_the_history() {
+        let record = CollatorRecord::new("a".to_string(), CollatorKind::Validator);
+        let mut collator = CollatorResult::from_record(&record, false, false);
+        assert!(!serde_json::to_string(&collator)
+            .unwrap()
+            .contains("session"));
+        collator.session = Some(7);
+        assert!(serde_json::to_string(&collator)
+            .unwrap()
+            .starts_with(r#"{"address":"a","session":7,"#));
+    }
+
+    #[test]
+    fn collators_result_has_the_session_unless_it_is_the_history_of_a_collator() {
+        let result = CollatorsResult::new(
+            "ah".into(),
+            1000,
+            7,
+            Default::default(),
+            vec![],
+            false,
+            false,
+        );
+        assert!(serde_json::to_string(&result)
+            .unwrap()
+            .contains(r#""session":7"#));
+        let history = CollatorsResult {
+            session: None,
+            ..result
+        };
+        assert!(!serde_json::to_string(&history).unwrap().contains("session"));
     }
 
     #[test]

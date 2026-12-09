@@ -40,7 +40,7 @@ pub use asset_hub_runtime::{
 use log::warn;
 use onet_core::error::OnetError;
 use onet_records::{EraIndex, Points};
-use subxt::{utils::AccountId32, OnlineClientAtBlock, PolkadotConfig};
+use subxt::{events::Event, utils::AccountId32, OnlineClientAtBlock, PolkadotConfig};
 
 pub type AssetHubCall = asset_hub_runtime::runtime_types::asset_hub_kusama_runtime::RuntimeCall;
 pub type NominationPoolsCall =
@@ -299,6 +299,34 @@ pub async fn fetch_own_stake_via_stash(
     Ok(staking_ledger.active)
 }
 
+/// Fetch the active bond of a stash, zero if it is no longer bonded.
+/// Note: unlike `fetch_own_stake_via_stash`, a failed request is an error and not zero.
+pub async fn fetch_active_stake(
+    at: &OnlineClientAtBlock<PolkadotConfig>,
+    stash: &AccountId32,
+) -> Result<u128, OnetError> {
+    let addr = asset_hub_runtime::storage().staking().bonded();
+    let Some(controller) = at
+        .storage()
+        .try_fetch(addr, (*stash,))
+        .await?
+        .map(|v| v.decode())
+        .transpose()?
+    else {
+        return Ok(0);
+    };
+
+    let addr = asset_hub_runtime::storage().staking().ledger();
+    let ledger = at
+        .storage()
+        .try_fetch(addr, (controller,))
+        .await?
+        .map(|v| v.decode())
+        .transpose()?;
+
+    Ok(ledger.map(|l| l.active).unwrap_or_default())
+}
+
 /// Fetch account info given a stash at the specified block hash
 pub async fn fetch_account_info(
     at: &OnlineClientAtBlock<PolkadotConfig>,
@@ -438,6 +466,109 @@ pub async fn fetch_candidates(
         .map(|v| v.decode())
         .transpose()?
         .map(|BoundedVec(v)| v.into_iter().map(|c| c.who).collect())
+        .unwrap_or_default())
+}
+
+/// Decodes the session events. Currently only NewSession is supported,
+/// and returns the session index from the event, if it is a new session.
+pub fn decode_session_events(event: &Event<'_, PolkadotConfig>) -> Result<Option<u32>, OnetError> {
+    Ok(event
+        .decode_fields_as::<asset_hub_runtime::session::events::NewSession>()
+        .transpose()?
+        .map(|ev| ev.session_index))
+}
+
+/// Decodes the candidacy events, if the event is a candidate added, bond updated, removed or replaced event.
+/// Returns the accounts with their new deposit, which is none once the account is no longer a candidate.
+pub fn decode_candidacy_events(
+    event: &Event<'_, PolkadotConfig>,
+) -> Result<Vec<(AccountId32, Option<u128>)>, OnetError> {
+    if let Some(ev) = event
+        .decode_fields_as::<asset_hub_runtime::collator_selection::events::CandidateAdded>()
+        .transpose()?
+    {
+        return Ok(vec![(ev.account_id, Some(ev.deposit))]);
+    }
+    if let Some(ev) = event
+        .decode_fields_as::<asset_hub_runtime::collator_selection::events::CandidateBondUpdated>()
+        .transpose()?
+    {
+        return Ok(vec![(ev.account_id, Some(ev.deposit))]);
+    }
+    if let Some(ev) = event
+        .decode_fields_as::<asset_hub_runtime::collator_selection::events::CandidateRemoved>()
+        .transpose()?
+    {
+        return Ok(vec![(ev.account_id, None)]);
+    }
+    if let Some(ev) = event
+        .decode_fields_as::<asset_hub_runtime::collator_selection::events::CandidateReplaced>()
+        .transpose()?
+    {
+        return Ok(vec![(ev.old, None), (ev.new, Some(ev.deposit))]);
+    }
+    Ok(Vec::new())
+}
+
+/// Decodes the staking events, if the event is a bond, unbond, withdraw, slash, reward or staker removed event,
+/// and returns the stash of the account whose bond changed.
+pub fn decode_staking_events(
+    event: &Event<'_, PolkadotConfig>,
+) -> Result<Option<AccountId32>, OnetError> {
+    if let Some(ev) = event
+        .decode_fields_as::<asset_hub_runtime::staking::events::Bonded>()
+        .transpose()?
+    {
+        return Ok(Some(ev.stash));
+    }
+    if let Some(ev) = event
+        .decode_fields_as::<asset_hub_runtime::staking::events::Unbonded>()
+        .transpose()?
+    {
+        return Ok(Some(ev.stash));
+    }
+    if let Some(ev) = event
+        .decode_fields_as::<asset_hub_runtime::staking::events::Withdrawn>()
+        .transpose()?
+    {
+        return Ok(Some(ev.stash));
+    }
+    if let Some(ev) = event
+        .decode_fields_as::<asset_hub_runtime::staking::events::Slashed>()
+        .transpose()?
+    {
+        return Ok(Some(ev.staker));
+    }
+    if let Some(ev) = event
+        .decode_fields_as::<asset_hub_runtime::staking::events::Rewarded>()
+        .transpose()?
+    {
+        return Ok(Some(ev.stash));
+    }
+    if let Some(ev) = event
+        .decode_fields_as::<asset_hub_runtime::staking::events::StakerRemoved>()
+        .transpose()?
+    {
+        return Ok(Some(ev.stash));
+    }
+    Ok(None)
+}
+
+/// Fetch the permissionless collator candidates and their deposits, at an already resolved block.
+pub async fn fetch_candidate_deposits(
+    at: &OnlineClientAtBlock<PolkadotConfig>,
+) -> Result<Vec<(AccountId32, u128)>, OnetError> {
+    let addr = asset_hub_runtime::storage()
+        .collator_selection()
+        .candidate_list();
+
+    Ok(at
+        .storage()
+        .try_fetch(addr, ())
+        .await?
+        .map(|v| v.decode())
+        .transpose()?
+        .map(|BoundedVec(v)| v.into_iter().map(|c| (c.who, c.deposit)).collect())
         .unwrap_or_default())
 }
 

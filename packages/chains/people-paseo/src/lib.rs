@@ -25,7 +25,7 @@ use onet_core::error::OnetError;
 use onet_records::Identity;
 use std::result::Result;
 use subxt::utils::AccountId32;
-use subxt::{OnlineClientAtBlock, PolkadotConfig};
+use subxt::{events::Event, OnlineClientAtBlock, PolkadotConfig};
 
 #[subxt::subxt(
     runtime_metadata_path = "artifacts/metadata/people_paseo_metadata.scale",
@@ -239,6 +239,65 @@ pub async fn fetch_candidates(
         .map(|v| v.decode())
         .transpose()?
         .map(|BoundedVec(v)| v.into_iter().map(|c| c.who).collect())
+        .unwrap_or_default())
+}
+
+/// Decodes the session events. Currently only NewSession is supported,
+/// and returns the session index from the event, if it is a new session.
+pub fn decode_session_events(event: &Event<'_, PolkadotConfig>) -> Result<Option<u32>, OnetError> {
+    Ok(event
+        .decode_fields_as::<people_runtime::session::events::NewSession>()
+        .transpose()?
+        .map(|ev| ev.session_index))
+}
+
+/// Decodes the candidacy events, if the event is a candidate added, bond updated, removed or replaced event.
+/// Returns the accounts with their new deposit, which is none once the account is no longer a candidate.
+pub fn decode_candidacy_events(
+    event: &Event<'_, PolkadotConfig>,
+) -> Result<Vec<(AccountId32, Option<u128>)>, OnetError> {
+    if let Some(ev) = event
+        .decode_fields_as::<people_runtime::collator_selection::events::CandidateAdded>()
+        .transpose()?
+    {
+        return Ok(vec![(ev.account_id, Some(ev.deposit))]);
+    }
+    if let Some(ev) = event
+        .decode_fields_as::<people_runtime::collator_selection::events::CandidateBondUpdated>()
+        .transpose()?
+    {
+        return Ok(vec![(ev.account_id, Some(ev.deposit))]);
+    }
+    if let Some(ev) = event
+        .decode_fields_as::<people_runtime::collator_selection::events::CandidateRemoved>()
+        .transpose()?
+    {
+        return Ok(vec![(ev.account_id, None)]);
+    }
+    if let Some(ev) = event
+        .decode_fields_as::<people_runtime::collator_selection::events::CandidateReplaced>()
+        .transpose()?
+    {
+        return Ok(vec![(ev.old, None), (ev.new, Some(ev.deposit))]);
+    }
+    Ok(Vec::new())
+}
+
+/// Fetch the permissionless collator candidates and their deposits, at an already resolved block.
+pub async fn fetch_candidate_deposits(
+    at: &OnlineClientAtBlock<PolkadotConfig>,
+) -> Result<Vec<(AccountId32, u128)>, OnetError> {
+    let addr = people_runtime::storage()
+        .collator_selection()
+        .candidate_list();
+
+    Ok(at
+        .storage()
+        .try_fetch(addr, ())
+        .await?
+        .map(|v| v.decode())
+        .transpose()?
+        .map(|BoundedVec(v)| v.into_iter().map(|c| (c.who, c.deposit)).collect())
         .unwrap_or_default())
 }
 

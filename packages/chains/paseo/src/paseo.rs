@@ -30,11 +30,9 @@ use onet_asset_hub_paseo::{
             pallet_staking_async::pallet::pallet::BoundedExposurePage,
             sp_arithmetic::per_things::Perbill,
         },
-        // staking::events::PagedElectionProceeded,
         staking::events::SessionRotated,
-        // staking_rc_client::events::OffenceReceived,
-        // staking_rc_client::events::SessionReportReceived,
     },
+    fetch_active_stake,
 };
 
 use onet_asset_hub_paseo::{
@@ -45,11 +43,11 @@ use onet_asset_hub_paseo::{
     fetch_relay_parent_block_number, fetch_total_issuance, AssetHubCall, NominationPoolsCall,
 };
 use onet_cache::{
-    cache_best_block, cache_block_author, cache_board_limits_at_session, cache_collator_records,
-    cache_finalized_block, cache_network_stats_at_session, cache_nomination_pool,
-    cache_nomination_pool_nominees, cache_nomination_pool_stats, cache_para_id, cache_records,
-    cache_records_at_new_session, cache_validator_profile, cache_validator_profile_only,
-    cache_waiting_validator, rehydrate_collator_records,
+    cache_best_block, cache_block_author, cache_board_limits_at_session, cache_collator_profile,
+    cache_collator_records, cache_finalized_block, cache_network_stats_at_session,
+    cache_nomination_pool, cache_nomination_pool_nominees, cache_nomination_pool_stats,
+    cache_para_id, cache_records, cache_records_at_new_session, cache_validator_profile,
+    cache_validator_profile_only, cache_waiting_validator, rehydrate_collator_records,
 };
 use onet_cache::{
     error::CacheError,
@@ -76,6 +74,7 @@ use onet_pools::{
 };
 
 use onet_records::{
+    collators::{BlockEvent, Candidacy, CollatorProfileRecord},
     AuthorityIndex, AuthorityRecord, BlockNumber, DiscoveryRecord, EpochIndex, EpochKey, EraIndex,
     NetworkSessionStats, ParaId, ParaRecord, ParaStats, Points, Records, Subscribers, Subset,
     SubsetStats, ValidatorProfileRecord,
@@ -88,7 +87,7 @@ use redis::aio::MultiplexedConnection as Connection;
 
 use codec::Decode;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     convert::{TryFrom, TryInto},
     fs,
     iter::FromIterator,
@@ -118,7 +117,7 @@ use subxt_signer::sr25519::Keypair;
 pub mod relay_runtime {}
 
 use crate::custom_types::PreDigest;
-use crate::para::{aura_slot, fetch_block_author, process_para_block};
+use crate::para::{aura_slot, fetch_block_author, fetch_current_collators, process_para_block};
 use onet_chains::SupportedParasRuntime;
 
 use relay_runtime::{
@@ -938,6 +937,73 @@ async fn track_para_block(
     }
 }
 
+/// Update the profiles affected by the events of a parachain, up to the given block.
+async fn cache_block_events(
+    onet: &Onet,
+    cache: &mut Connection,
+    runtime: SupportedParasRuntime,
+    block_hash: H256,
+    block_events: Vec<BlockEvent>,
+) -> Result<(), OnetError> {
+    let mut stashes: BTreeSet<[u8; 32]> = BTreeSet::new();
+    for event in block_events {
+        match event {
+            BlockEvent::Candidacy { account, deposit } => {
+                let cached = redis::cmd("GET")
+                    .arg(CacheKey::CollatorProfileByAccount(account))
+                    .query_async::<Option<String>>(cache)
+                    .await
+                    .map_err(CacheError::RedisCMDError)?;
+                let mut profile = match cached {
+                    Some(data) => serde_json::from_str::<CollatorProfileRecord>(&data)?,
+                    None if deposit.is_none() => continue,
+                    None => {
+                        let at_people = onet.people_client().at_current_block().await?;
+                        CollatorProfileRecord {
+                            stash: account.to_string(),
+                            identity: get_identity(&at_people, &account, None).await?,
+                            candidacy: Vec::new(),
+                        }
+                    }
+                };
+                profile.set_candidacy(runtime.para_id(), deposit);
+                info!("{runtime}: candidacy deposit of {account} changed to {deposit:?}");
+                cache_collator_profile(cache, account, &profile).await?;
+            }
+            // Note: the session is followed along with the blocks, there is nothing to cache
+            BlockEvent::Session { .. } => {}
+            BlockEvent::Staking { stash } => {
+                stashes.insert(stash.0);
+            }
+        }
+    }
+
+    if stashes.is_empty() {
+        return Ok(());
+    }
+    let at = onet.asset_hub_client().at_block(block_hash).await?;
+    for key in stashes {
+        let stash = AccountId32(key);
+        // Note: only validators have a profile, nominators are skipped
+        let Some(data) = redis::cmd("GET")
+            .arg(CacheKey::ValidatorProfileByAccount(stash))
+            .query_async::<Option<String>>(cache)
+            .await
+            .map_err(CacheError::RedisCMDError)?
+        else {
+            continue;
+        };
+        let mut profile: ValidatorProfileRecord = serde_json::from_str(&data)?;
+        let own_stake = fetch_active_stake(&at, &stash).await?;
+        if own_stake != profile.own_stake {
+            info!("{runtime}: own stake of {stash} changed to {own_stake}");
+            profile.own_stake = own_stake;
+            cache_validator_profile_only(cache, &CONFIG, &profile, &stash).await?;
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn try_track_para_block(
     onet: &Onet,
@@ -972,7 +1038,12 @@ async fn try_track_para_block(
         records,
     )
     .await?;
+    // Note: the block events are taken even without cache, so they do not pile up in memory
+    let block_events = records.take_block_events(para_id);
     if let Some(cache) = cache.as_mut() {
+        if let Err(e) = cache_block_events(onet, cache, runtime, block_hash, block_events).await {
+            error!("{runtime}: events of block {block_number} not cached: {e:?}");
+        }
         cache_collator_records(cache, chain_key, para_id, records).await?;
     }
     Ok(())
@@ -3027,6 +3098,48 @@ pub async fn try_run_cache_session_stats_records(
     Ok(())
 }
 
+/// Cache the profile, with the identity from the people chain, of the collators of the current
+/// session of every parachain and of the permissionless candidates, selected or not.
+async fn cache_collator_profiles(
+    onet: &Onet,
+    cache: &mut Connection,
+    at_people: &OnlineClientAtBlock<PolkadotConfig>,
+) -> Result<(), OnetError> {
+    let mut accounts: BTreeMap<[u8; 32], Vec<Candidacy>> = BTreeMap::new();
+    for (chain, runtime) in [
+        (Some(onet.asset_hub()), SupportedParasRuntime::AssetHubPaseo),
+        (Some(onet.people()), SupportedParasRuntime::PeoplePaseo),
+    ] {
+        let Some(chain) = chain else { continue };
+        match fetch_current_collators(chain, runtime).await {
+            Ok((collators, candidates)) => {
+                for account in collators {
+                    accounts.entry(account.0).or_default();
+                }
+                for (account, deposit) in candidates {
+                    accounts.entry(account.0).or_default().push(Candidacy {
+                        pid: runtime.para_id(),
+                        deposit,
+                    });
+                }
+            }
+            Err(e) => warn!("{runtime}: collators not fetched: {e:?}"),
+        }
+    }
+
+    // Note: the same account usually collates on more than one parachain, so it has a single profile
+    for (key, candidacy) in accounts {
+        let account = AccountId32(key);
+        let profile = CollatorProfileRecord {
+            stash: account.to_string(),
+            identity: get_identity(at_people, &account, None).await?,
+            candidacy,
+        };
+        cache_collator_profile(cache, account, &profile).await?;
+    }
+    Ok(())
+}
+
 /// ---
 /// cache all validators profile and snapshot session stats at the last block of the session
 pub async fn cache_session_stats_records(
@@ -3144,6 +3257,12 @@ pub async fn cache_session_stats_records(
             .await?;
 
         validators.push(profile);
+    }
+
+    // cache the profile of every collator
+    // Note: it must not stop the caching of the validators and session stats
+    if let Err(e) = cache_collator_profiles(&onet, &mut cache, &at_people).await {
+        error!("cache_collator_profiles error: {:?}", e);
     }
 
     // track chilled nodes by checking if a session authority is no longer part of the validator list

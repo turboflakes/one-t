@@ -22,7 +22,10 @@
 use crate::error::ApiError;
 use crate::{
     helpers::respond_json,
-    responses::{CollatorByStashResult, CollatorGradeResult, CollatorsResult, ValidatorResult},
+    responses::{
+        CollatorByStashResult, CollatorGradeResult, CollatorResult, CollatorsResult,
+        ValidatorResult,
+    },
 };
 use actix_web::web::{Data, Json, Path, Query};
 use log::warn;
@@ -34,7 +37,10 @@ use onet_cache::{
 use onet_config::CONFIG;
 use onet_records::{
     collation_grade,
-    collators::{CollatorKind, CollatorRecord, CollatorSessionStats, CollatorSummary, LiveSlot},
+    collators::{
+        CollatorKind, CollatorProfileRecord, CollatorRecord, CollatorSessionStats, CollatorSummary,
+        LiveSlot,
+    },
     session_weight, weighted_mcr, BlockNumber, EpochIndex, Grade, ParaId,
 };
 use redis::aio::MultiplexedConnection as Connection;
@@ -76,6 +82,15 @@ pub struct Params {
     // kind_counter_only is the same as `kind_counter` but the collators (`data`) are not retrieved, default false
     #[serde(default)]
     kind_counter_only: bool,
+    // address of a collator, to retrieve only its own entry in each session
+    // Note: `stats`, `slot`, `kind` and `kind_counter` are ignored
+    #[serde(default)]
+    address: Option<String>,
+    // number of sessions of the collator to be retrieved, ending at `session` included, default 1
+    // Note: only with `address`, sessions where the collator was not found are not included.
+    // It can not be higher than `ONET_MAXIMUM_NUMBER_LAST_SESSIONS`
+    #[serde(default)]
+    number_last_sessions: Option<u32>,
 }
 
 fn default_chain() -> ChainKey {
@@ -99,6 +114,19 @@ pub async fn get_collators(
     }
 
     let mut conn = get_conn(&cache).await?;
+    match (&params.address, params.number_last_sessions) {
+        (Some(address), _) => {
+            let result =
+                get_collator_history(&mut conn as &mut Connection, &params, address).await?;
+            return respond_json(result);
+        }
+        (None, Some(_)) => {
+            let msg = "Parameter number_last_sessions requires the parameter address".to_string();
+            warn!("{}", msg);
+            return Err(ApiError::BadRequest(msg));
+        }
+        (None, None) => {}
+    }
     let mut result = get_collators_result(
         &mut conn as &mut Connection,
         &params.chain_key,
@@ -118,6 +146,79 @@ pub async fn get_collators(
     }
 
     respond_json(result)
+}
+
+/// Session index from the parameter, the current one if it is not a number
+fn session_index(session: &Index, current: Option<EpochIndex>) -> EpochIndex {
+    match session {
+        Index::Num(index) => *index as EpochIndex,
+        Index::Str(index) if index != "current" => index.parse::<EpochIndex>().unwrap_or_default(),
+        _ => current.unwrap_or_default(),
+    }
+}
+
+/// Entries of a collator over its last sessions, oldest first.
+/// Note: the sessions where the collator was not found are not included.
+async fn get_collator_history(
+    conn: &mut Connection,
+    params: &Params,
+    address: &str,
+) -> Result<CollatorsResult, ApiError> {
+    let account = AccountId32::from_str(address)
+        .map_err(|e| ApiError::BadRequest(format!("Invalid address: {address:?} error: {e:?}")))?;
+    let number = params.number_last_sessions.unwrap_or(1);
+    if number == 0 || number > CONFIG.maximum_number_last_sessions {
+        let msg = format!(
+            "The value of parameter 'number_last_sessions' must be between 1 and {}.",
+            CONFIG.maximum_number_last_sessions
+        );
+        warn!("{}", msg);
+        return Err(ApiError::BadRequest(msg));
+    }
+
+    let current: Option<EpochIndex> = redis::cmd("GET")
+        .arg(CacheKey::CollatorCurrentSession(params.chain_key.clone()))
+        .query_async(&mut *conn)
+        .await
+        .map_err(CacheError::RedisCMDError)?;
+    let end = session_index(&params.session, current);
+
+    // Note: the last block authored is not bound to the session
+    let lab: Option<BlockNumber> = redis::cmd("HGET")
+        .arg(CacheKey::LastAuthoredBlock(params.chain_key.clone()))
+        .arg(account.to_string())
+        .query_async(&mut *conn)
+        .await
+        .map_err(CacheError::RedisCMDError)?;
+
+    let mut data: Vec<CollatorResult> = Vec::new();
+    for session in end.saturating_sub(number - 1)..=end {
+        let serialized: Option<String> = redis::cmd("HGET")
+            .arg(CacheKey::CollatorRecord(
+                params.chain_key.clone(),
+                session,
+                account,
+            ))
+            .arg("record")
+            .query_async(&mut *conn)
+            .await
+            .map_err(CacheError::RedisCMDError)?;
+        if let Some(serialized) = serialized {
+            let record: CollatorRecord = serde_json::from_str(&serialized)?;
+            let mut collator =
+                CollatorResult::from_record(&record, params.block_numbers, params.missed_slots);
+            collator.session = Some(session);
+            collator.lab = lab;
+            data.push(collator);
+        }
+    }
+
+    Ok(CollatorsResult {
+        chain_key: params.chain_key.to_string(),
+        para_id: get_para_id(conn, &params.chain_key).await?,
+        data: Some(data),
+        ..Default::default()
+    })
 }
 
 /// Get a collator of a parachain session by stash
@@ -268,6 +369,30 @@ fn grade_collator(summaries: &[CollatorSummary]) -> CollatorGradeResult {
     }
 }
 
+/// Get the profile of a collator by stash
+pub async fn get_collator_profile_by_stash(
+    stash: Path<String>,
+    cache: Data<RedisPool>,
+) -> Result<Json<CollatorProfileRecord>, ApiError> {
+    let stash = stash.into_inner();
+    let account = AccountId32::from_str(&stash)
+        .map_err(|e| ApiError::BadRequest(format!("Invalid account: {stash:?} error: {e:?}")))?;
+
+    let mut conn = get_conn(&cache).await?;
+    let serialized: String = redis::cmd("GET")
+        .arg(CacheKey::CollatorProfileByAccount(account))
+        .query_async::<Option<String>>(&mut conn as &mut Connection)
+        .await
+        .map_err(CacheError::RedisCMDError)?
+        .ok_or_else(|| {
+            let msg = format!("Profile for collator address {account} was not found.");
+            warn!("{}", msg);
+            ApiError::NotFound(msg)
+        })?;
+
+    respond_json(serde_json::from_str(&serialized)?)
+}
+
 /// Pick a collator from the collators of a parachain session, not found if it is not one of them.
 pub fn find_collator(
     result: CollatorsResult,
@@ -282,6 +407,7 @@ pub fn find_collator(
         data,
         ..
     } = result;
+    let session = session.unwrap_or_default();
     let collator = data
         .unwrap_or_default()
         .into_iter()
@@ -324,11 +450,7 @@ pub async fn get_collators_result(
         .await
         .map_err(CacheError::RedisCMDError)?;
 
-    let session_index: EpochIndex = match session {
-        Index::Num(index) => *index as EpochIndex,
-        Index::Str(index) if index != "current" => index.parse::<EpochIndex>().unwrap_or_default(),
-        _ => current_session.unwrap_or_default(),
-    };
+    let session_index = session_index(session, current_session);
 
     let data = get_collator_records(conn, chain_key, session_index).await?;
 
@@ -495,6 +617,15 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn session_index_is_the_current_one_unless_it_is_a_number() {
+        assert_eq!(session_index(&Index::Current, Some(9)), 9);
+        assert_eq!(session_index(&Index::Current, None), 0);
+        assert_eq!(session_index(&Index::Num(5), Some(9)), 5);
+        assert_eq!(session_index(&Index::Str("7".into()), Some(9)), 7);
+        assert_eq!(session_index(&Index::Str("current".into()), Some(9)), 9);
+    }
 
     #[test]
     fn find_collator_keeps_the_slot_only_if_it_belongs_to_the_collator() {

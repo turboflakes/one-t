@@ -30,7 +30,10 @@ use crate::types::{CacheKey, ChainKey, Verbosity};
 use log::{info, warn};
 use onet_config::{Config, CONFIG};
 use onet_records::{
-    collators::{CollationIndex, CollatorRecord, CollatorSessionStats, CollatorSummary},
+    collators::{
+        CollationIndex, CollatorProfileRecord, CollatorRecord, CollatorSessionStats,
+        CollatorSummary,
+    },
     AuthorityIndex, BlockNumber, EpochIndex, ParaId, Records,
 };
 use redis::aio::MultiplexedConnection as Connection;
@@ -75,6 +78,22 @@ pub async fn cache_para_id(
     redis::cmd("SET")
         .arg(CacheKey::ParaId(chain_key))
         .arg(para_id.to_string())
+        .query_async::<()>(cache)
+        .await
+        .map_err(CacheError::RedisCMDError)
+}
+
+/// Cache the profile of a collator
+pub async fn cache_collator_profile(
+    cache: &mut Connection,
+    account: AccountId32,
+    profile: &CollatorProfileRecord,
+) -> Result<(), CacheError> {
+    redis::cmd("SET")
+        .arg(CacheKey::CollatorProfileByAccount(account))
+        .arg(serde_json::to_string(profile)?)
+        .arg("EX")
+        .arg(CONFIG.cache_writer_prunning)
         .query_async::<()>(cache)
         .await
         .map_err(CacheError::RedisCMDError)
