@@ -27,7 +27,7 @@ use onet_core::core::ChainClient;
 use onet_core::error::OnetError;
 use onet_people_paseo as people;
 use onet_records::{
-    collators::{CollatorKind, SlotIndex},
+    collators::{BlockEvent, CollatorKind, SlotIndex},
     BlockNumber, EraIndex, Records,
 };
 use subxt::{
@@ -193,7 +193,12 @@ async fn process_block(
         );
     }
 
-    let new_session = fetch_session_events(runtime, &at).await?;
+    let block_events = fetch_block_events(runtime, &at).await?;
+    let new_session = block_events.iter().rev().find_map(|event| match event {
+        BlockEvent::Session { index } => Some(*index),
+        _ => None,
+    });
+    records.add_block_events(para_id, block_events);
 
     // The session index changes in the block of the event, the collators only apply from the next block
     if let Some(session_index) = new_session {
@@ -324,35 +329,38 @@ async fn fetch_session_current_index(
     }
 }
 
-/// Fetch the `NewSession` session index.
-async fn fetch_session_events(
+/// Read the events of a block that are followed.
+async fn fetch_block_events(
     runtime: SupportedParasRuntime,
     at: &OnlineClientAtBlock<PolkadotConfig>,
-) -> Result<Option<u32>, OnetError> {
-    let mut new_session = None;
+) -> Result<Vec<BlockEvent>, OnetError> {
+    let mut block_events = Vec::new();
     for event in at.events().fetch().await?.iter() {
         let Ok(event) = event else { continue };
         match runtime {
             SupportedParasRuntime::AssetHubPaseo => {
-                if let Some(ev) = event
-                    .decode_fields_as::<asset_hub::asset_hub_runtime::session::events::NewSession>()
-                    .transpose()?
-                {
-                    new_session = Some(ev.session_index);
+                if let Some(index) = asset_hub::decode_session_events(&event)? {
+                    block_events.push(BlockEvent::Session { index });
+                }
+                for (account, deposit) in asset_hub::decode_candidacy_events(&event)? {
+                    block_events.push(BlockEvent::Candidacy { account, deposit });
+                }
+                if let Some(stash) = asset_hub::decode_staking_events(&event)? {
+                    block_events.push(BlockEvent::Staking { stash });
                 }
             }
             SupportedParasRuntime::PeoplePaseo => {
-                if let Some(ev) = event
-                    .decode_fields_as::<people::people_runtime::session::events::NewSession>()
-                    .transpose()?
-                {
-                    new_session = Some(ev.session_index);
+                if let Some(index) = people::decode_session_events(&event)? {
+                    block_events.push(BlockEvent::Session { index });
+                }
+                for (account, deposit) in people::decode_candidacy_events(&event)? {
+                    block_events.push(BlockEvent::Candidacy { account, deposit });
                 }
             }
             _ => return Err(unsupported(runtime)),
         }
     }
-    Ok(new_session)
+    Ok(block_events)
 }
 
 /// Collators ordered as the aura authorities (session validators).

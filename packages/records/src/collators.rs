@@ -158,6 +158,35 @@ pub struct CollatorProfileRecord {
     pub candidacy: Vec<Candidacy>,
 }
 
+impl CollatorProfileRecord {
+    /// Set the candidacy deposit on a parachain, none removes the candidacy
+    pub fn set_candidacy(&mut self, pid: ParaId, deposit: Option<u128>) {
+        self.candidacy.retain(|c| c.pid != pid);
+        if let Some(deposit) = deposit {
+            self.candidacy.push(Candidacy { pid, deposit });
+            self.candidacy.sort_by_key(|c| c.pid);
+        }
+    }
+}
+
+/// Event of a block that changes something that needs to be cached
+#[derive(Debug, Clone, PartialEq)]
+pub enum BlockEvent {
+    // a new session of the parachain started
+    Session {
+        index: u32,
+    },
+    // candidacy deposit of a collator, none once it is no longer a candidate
+    Candidacy {
+        account: AccountId32,
+        deposit: Option<u128>,
+    },
+    // the staking bond of the account changed
+    Staking {
+        stash: AccountId32,
+    },
+}
+
 /// Permissionless candidacy of an account to collate on a parachain
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Candidacy {
@@ -719,6 +748,27 @@ mod tests {
             (acc(2), CollatorKind::Validator),
         ]);
         t
+    }
+
+    #[test]
+    fn collator_profile_candidacy_is_set_by_parachain() {
+        let mut profile = CollatorProfileRecord {
+            stash: "a".to_string(),
+            identity: None,
+            candidacy: Vec::new(),
+        };
+        profile.set_candidacy(1004, Some(20));
+        profile.set_candidacy(1000, Some(10));
+        profile.set_candidacy(1004, Some(30));
+        let set: Vec<_> = profile
+            .candidacy
+            .iter()
+            .map(|c| (c.pid, c.deposit))
+            .collect();
+        assert_eq!(set, vec![(1000, 10), (1004, 30)]);
+        profile.set_candidacy(1000, None);
+        profile.set_candidacy(1004, None);
+        assert!(profile.candidacy.is_empty());
     }
 
     #[test]

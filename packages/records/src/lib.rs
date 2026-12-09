@@ -21,7 +21,7 @@
 
 pub mod collators;
 
-use collators::{CollatorRecord, ParaSlots};
+use collators::{BlockEvent, CollatorRecord, ParaSlots};
 use log::info;
 use onet_config::CONFIG;
 use serde::{Deserialize, Serialize};
@@ -406,6 +406,8 @@ pub struct Records {
     para_slots: HashMap<ParaId, ParaSlots>,
     // collator data pending to be cached, and already cached, by parachain
     para_cache: HashMap<ParaId, ParaCacheState>,
+    // events read from the parachain blocks, pending to be cached, by parachain
+    block_events: HashMap<ParaId, Vec<BlockEvent>>,
 }
 
 impl Records {
@@ -447,6 +449,7 @@ impl Records {
             para_epoch_blocks: HashMap::new(),
             para_slots: HashMap::new(),
             para_cache: HashMap::new(),
+            block_events: HashMap::new(),
         }
     }
 
@@ -456,6 +459,18 @@ impl Records {
 
     pub fn para_slots_mut(&mut self, para_id: ParaId) -> &mut ParaSlots {
         self.para_slots.entry(para_id).or_default()
+    }
+
+    /// Add the events read from a parachain block
+    pub fn add_block_events(&mut self, para_id: ParaId, events: Vec<BlockEvent>) {
+        if !events.is_empty() {
+            self.block_events.entry(para_id).or_default().extend(events);
+        }
+    }
+
+    /// Events of a parachain pending to be cached, in the order they were read
+    pub fn take_block_events(&mut self, para_id: ParaId) -> Vec<BlockEvent> {
+        self.block_events.remove(&para_id).unwrap_or_default()
     }
 
     /// Track a parachain block and add the slots it closes to the collator records
@@ -2724,6 +2739,24 @@ mod tests {
         assert_eq!(collation_grade(0.02), Grade::A);
         assert_eq!(collation_grade(0.25), Grade::Cp);
         assert_eq!(collation_grade(1.0), Grade::F);
+    }
+
+    #[test]
+    fn block_events_are_taken_once_by_para_in_order() {
+        let event = |n: u8, deposit| BlockEvent::Candidacy {
+            account: AccountId32([n; 32]),
+            deposit,
+        };
+        let mut records = Records::with_era_epoch_and_block(10, 100, 1);
+        records.add_block_events(1000, vec![event(0, Some(1)), event(1, None)]);
+        records.add_block_events(1004, vec![event(2, Some(3))]);
+        records.add_block_events(1000, vec![event(0, Some(2))]);
+        assert_eq!(
+            records.take_block_events(1000),
+            vec![event(0, Some(1)), event(1, None), event(0, Some(2))]
+        );
+        assert!(records.take_block_events(1000).is_empty());
+        assert_eq!(records.take_block_events(1004), vec![event(2, Some(3))]);
     }
 
     #[test]

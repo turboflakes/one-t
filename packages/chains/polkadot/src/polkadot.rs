@@ -30,11 +30,9 @@ use onet_asset_hub_polkadot::{
             pallet_staking_async::pallet::pallet::BoundedExposurePage,
             sp_arithmetic::per_things::Perbill,
         },
-        // staking::events::PagedElectionProceeded,
         staking::events::SessionRotated,
-        // staking_rc_client::events::OffenceReceived,
-        // staking_rc_client::events::SessionReportReceived,
     },
+    fetch_active_stake,
 };
 
 use onet_asset_hub_polkadot::{
@@ -76,7 +74,7 @@ use onet_pools::{
 };
 
 use onet_records::{
-    collators::{Candidacy, CollatorProfileRecord},
+    collators::{BlockEvent, Candidacy, CollatorProfileRecord},
     AuthorityIndex, AuthorityRecord, BlockNumber, DiscoveryRecord, EpochIndex, EpochKey, EraIndex,
     NetworkSessionStats, ParaId, ParaRecord, ParaStats, Points, Records, Subscribers, Subset,
     SubsetStats, ValidatorProfileRecord,
@@ -89,7 +87,7 @@ use redis::aio::MultiplexedConnection as Connection;
 
 use codec::Decode;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     convert::{TryFrom, TryInto},
     fs,
     iter::FromIterator,
@@ -967,6 +965,73 @@ async fn track_para_block(
     }
 }
 
+/// Update the profiles affected by the events of a parachain, up to the given block.
+async fn cache_block_events(
+    onet: &Onet,
+    cache: &mut Connection,
+    runtime: SupportedParasRuntime,
+    block_hash: H256,
+    block_events: Vec<BlockEvent>,
+) -> Result<(), OnetError> {
+    let mut stashes: BTreeSet<[u8; 32]> = BTreeSet::new();
+    for event in block_events {
+        match event {
+            BlockEvent::Candidacy { account, deposit } => {
+                let cached = redis::cmd("GET")
+                    .arg(CacheKey::CollatorProfileByAccount(account))
+                    .query_async::<Option<String>>(cache)
+                    .await
+                    .map_err(CacheError::RedisCMDError)?;
+                let mut profile = match cached {
+                    Some(data) => serde_json::from_str::<CollatorProfileRecord>(&data)?,
+                    None if deposit.is_none() => continue,
+                    None => {
+                        let at_people = onet.people_client().at_current_block().await?;
+                        CollatorProfileRecord {
+                            stash: account.to_string(),
+                            identity: get_identity(&at_people, &account, None).await?,
+                            candidacy: Vec::new(),
+                        }
+                    }
+                };
+                profile.set_candidacy(runtime.para_id(), deposit);
+                info!("{runtime}: candidacy deposit of {account} changed to {deposit:?}");
+                cache_collator_profile(cache, account, &profile).await?;
+            }
+            // Note: the session is followed along with the blocks, there is nothing to cache
+            BlockEvent::Session { .. } => {}
+            BlockEvent::Staking { stash } => {
+                stashes.insert(stash.0);
+            }
+        }
+    }
+
+    if stashes.is_empty() {
+        return Ok(());
+    }
+    let at = onet.asset_hub_client().at_block(block_hash).await?;
+    for key in stashes {
+        let stash = AccountId32(key);
+        // Note: only validators have a profile, nominators are skipped
+        let Some(data) = redis::cmd("GET")
+            .arg(CacheKey::ValidatorProfileByAccount(stash))
+            .query_async::<Option<String>>(cache)
+            .await
+            .map_err(CacheError::RedisCMDError)?
+        else {
+            continue;
+        };
+        let mut profile: ValidatorProfileRecord = serde_json::from_str(&data)?;
+        let own_stake = fetch_active_stake(&at, &stash).await?;
+        if own_stake != profile.own_stake {
+            info!("{runtime}: own stake of {stash} changed to {own_stake}");
+            profile.own_stake = own_stake;
+            cache_validator_profile_only(cache, &CONFIG, &profile, &stash).await?;
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn try_track_para_block(
     onet: &Onet,
@@ -1001,7 +1066,12 @@ async fn try_track_para_block(
         records,
     )
     .await?;
+    // Note: the block events are taken even without cache, so they do not pile up in memory
+    let block_events = records.take_block_events(para_id);
     if let Some(cache) = cache.as_mut() {
+        if let Err(e) = cache_block_events(onet, cache, runtime, block_hash, block_events).await {
+            error!("{runtime}: events of block {block_number} not cached: {e:?}");
+        }
         cache_collator_records(cache, chain_key, para_id, records).await?;
     }
     Ok(())
@@ -3063,7 +3133,6 @@ async fn cache_collator_profiles(
     cache: &mut Connection,
     at_people: &OnlineClientAtBlock<PolkadotConfig>,
 ) -> Result<(), OnetError> {
-
     let mut accounts: BTreeMap<[u8; 32], Vec<Candidacy>> = BTreeMap::new();
     for (chain, runtime) in [
         (
