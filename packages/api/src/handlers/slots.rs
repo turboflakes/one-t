@@ -55,6 +55,14 @@ pub struct Params {
     // only the slots owned by this account, default all
     #[serde(default)]
     owner: Option<String>,
+    // only the slots from this slot index (`ix`), included, default all
+    #[serde(default)]
+    from: Option<SlotIndex>,
+    // only the slots up to this slot index (`ix`), included, default all
+    // Note: `from` and `to` filter the slots before `number_last_slots` is applied, and they do
+    // not extend the sessions looked back
+    #[serde(default)]
+    to: Option<SlotIndex>,
 }
 
 fn default_chain() -> ChainKey {
@@ -160,6 +168,12 @@ pub async fn get_slots(
         warn!("{}", msg);
         return Err(ApiError::BadRequest(msg));
     }
+    let (from, to) = (params.from, params.to);
+    if from.zip(to).is_some_and(|(from, to)| from > to) {
+        let msg = "The value of parameter 'from' can not be higher than 'to'.".to_string();
+        warn!("{}", msg);
+        return Err(ApiError::BadRequest(msg));
+    }
     // Note: the account is written back to the format of the slot owners
     let owner = params
         .owner
@@ -187,7 +201,8 @@ pub async fn get_slots(
         let mut session = current;
         while slots.len() < number && current - session < CONFIG.maximum_slots_lookback_sessions {
             let records = get_collator_records(conn, &params.chain_key, session).await?;
-            slots.extend(owned_by(session_slots(session, &records), owner.as_deref()));
+            let owned = owned_by(session_slots(session, &records), owner.as_deref());
+            slots.extend(in_range(owned, from, to));
             if session == 0 {
                 break;
             }
@@ -270,6 +285,16 @@ fn owned_by(mut slots: Vec<SlotResult>, owner: Option<&str>) -> Vec<SlotResult> 
     slots
 }
 
+/// Keep only the slots between `from` and `to`, both included, an end that is not set is open.
+fn in_range(
+    mut slots: Vec<SlotResult>,
+    from: Option<SlotIndex>,
+    to: Option<SlotIndex>,
+) -> Vec<SlotResult> {
+    slots.retain(|s| from.is_none_or(|from| s.ix >= from) && to.is_none_or(|to| s.ix <= to));
+    slots
+}
+
 /// Keep the last `number` slots, ordered by slot index.
 fn last_slots(mut slots: Vec<SlotResult>, number: usize) -> Vec<SlotResult> {
     slots.sort_by_key(|s| s.ix);
@@ -302,6 +327,22 @@ mod tests {
         let owned = owned_by(slots.clone(), Some("5Grw"));
         assert_eq!(owned.iter().map(|s| s.ix).collect::<Vec<_>>(), [10, 12]);
         assert!(owned_by(slots, Some("5Unknown")).is_empty());
+    }
+
+    #[test]
+    fn slots_are_kept_in_range_with_both_ends_included() {
+        let slots = vec![slot(10, 1, 0), slot(11, 1, 1), slot(12, 1, 2)];
+        let ix = |from, to| {
+            in_range(slots.clone(), from, to)
+                .iter()
+                .map(|s| s.ix)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ix(None, None), [10, 11, 12]);
+        assert_eq!(ix(Some(11), None), [11, 12]);
+        assert_eq!(ix(None, Some(11)), [10, 11]);
+        assert_eq!(ix(Some(11), Some(11)), [11]);
+        assert!(ix(Some(13), None).is_empty());
     }
 
     #[test]
