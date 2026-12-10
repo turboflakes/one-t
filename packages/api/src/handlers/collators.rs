@@ -45,7 +45,7 @@ use onet_records::{
 };
 use redis::aio::MultiplexedConnection as Connection;
 use serde::Deserialize;
-use std::{collections::BTreeMap, str::FromStr};
+use std::{collections::BTreeMap, ops::Range, str::FromStr};
 use subxt::utils::AccountId32;
 
 #[derive(Debug, Deserialize, Clone, PartialEq)]
@@ -86,7 +86,8 @@ pub struct Params {
     // Note: `stats`, `slot`, `kind` and `kind_counter` are ignored
     #[serde(default)]
     address: Option<String>,
-    // number of sessions of the collator to be retrieved, ending at `session` included, default 1
+    // number of sessions of the collator to be retrieved before `session`, which is not included,
+    // as in `/sessions`. If not set, only `session` is retrieved
     // Note: only with `address`, sessions where the collator was not found are not included.
     // It can not be higher than `ONET_MAXIMUM_NUMBER_LAST_SESSIONS`
     #[serde(default)]
@@ -167,6 +168,14 @@ fn session_index(session: &Index, current: Option<EpochIndex>) -> EpochIndex {
     }
 }
 
+/// Sessions of the history of a collator, the ones before `current` if a number is set, only `current` if not
+fn history_sessions(current: EpochIndex, number: Option<u32>) -> Range<EpochIndex> {
+    match number {
+        Some(number) => current.saturating_sub(number)..current,
+        None => current..current + 1,
+    }
+}
+
 /// Entries of a collator over its last sessions, oldest first.
 /// Note: the sessions where the collator was not found are not included.
 async fn get_collator_history(
@@ -176,8 +185,10 @@ async fn get_collator_history(
 ) -> Result<CollatorsResult, ApiError> {
     let account = AccountId32::from_str(address)
         .map_err(|e| ApiError::BadRequest(format!("Invalid address: {address:?} error: {e:?}")))?;
-    let number = params.number_last_sessions.unwrap_or(1);
-    if number == 0 || number > CONFIG.maximum_number_last_sessions {
+    if params
+        .number_last_sessions
+        .is_some_and(|n| n == 0 || n > CONFIG.maximum_number_last_sessions)
+    {
         let msg = format!(
             "The value of parameter 'number_last_sessions' must be between 1 and {}.",
             CONFIG.maximum_number_last_sessions
@@ -191,7 +202,7 @@ async fn get_collator_history(
         .query_async(&mut *conn)
         .await
         .map_err(CacheError::RedisCMDError)?;
-    let end = session_index(&params.session, current);
+    let current = session_index(&params.session, current);
 
     // Note: the last block authored is not bound to the session
     let lab: Option<BlockNumber> = redis::cmd("HGET")
@@ -202,7 +213,7 @@ async fn get_collator_history(
         .map_err(CacheError::RedisCMDError)?;
 
     let mut data: Vec<CollatorResult> = Vec::new();
-    for session in end.saturating_sub(number - 1)..=end {
+    for session in history_sessions(current, params.number_last_sessions) {
         let serialized: Option<String> = redis::cmd("HGET")
             .arg(CacheKey::CollatorRecord(
                 params.chain_key.clone(),
@@ -672,6 +683,13 @@ mod tests {
         assert_eq!(session_index(&Index::Num(5), Some(9)), 5);
         assert_eq!(session_index(&Index::Str("7".into()), Some(9)), 7);
         assert_eq!(session_index(&Index::Str("current".into()), Some(9)), 9);
+    }
+
+    #[test]
+    fn history_sessions_do_not_include_the_current_one_when_a_number_is_set() {
+        assert_eq!(history_sessions(9, Some(6)), 3..9);
+        assert_eq!(history_sessions(2, Some(6)), 0..2);
+        assert_eq!(history_sessions(9, None), 9..10);
     }
 
     #[test]
