@@ -324,13 +324,15 @@ impl StreamHandler<Result<ws::Message, ws::ProtocolError>> for WsSession {
 /// Topics of the collators from the params `[chain_key, ..., kind]`, where chain_key is `ah`, `pp` or `bu`.
 /// Note: the collators and the stats are sent when a slot is closed. The optional kind (`i`, `p`, `v` or `u`)
 /// applies to all chains given and only the collators of that kind are sent.
+/// With `relay` the collators and the stats are of the relay chain session rather than the parachain one.
 fn collators_topics(params: &[String]) -> Vec<Topic> {
     let kind = params.iter().find_map(|p| CollatorKind::from_code(p));
+    let relay = params.iter().any(|p| p.eq_ignore_ascii_case("relay"));
     params
         .iter()
         .filter_map(|p| ChainKey::from_str(p).ok())
         .filter(|c| matches!(c, ChainKey::AH | ChainKey::PEOPLE | ChainKey::BULLETIN))
-        .map(|c| Topic::Collators(c, kind))
+        .map(|c| Topic::Collators(c, kind, relay))
         .collect()
 }
 
@@ -484,6 +486,11 @@ mod tests {
             topics(&["ah", "pp", "V"]),
             ["collators:ah:v", "collators:pp:v"]
         );
+        assert_eq!(
+            topics(&["ah", "pp", "v", "relay"]),
+            ["collators:ah:v:relay", "collators:pp:v:relay"]
+        );
+        assert_eq!(topics(&["bu", "RELAY"]), ["collators:bu:relay"]);
         // not collators chains
         assert_eq!(topics(&["rc", "xx", "I"]), Vec::<String>::new());
     }

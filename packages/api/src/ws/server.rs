@@ -334,12 +334,12 @@ mod tests {
         assert!(matches!(req.method, Methods::UnsubscribeCollators));
 
         assert_eq!(
-            Topic::Collators(ChainKey::PEOPLE, None).to_string(),
+            Topic::Collators(ChainKey::PEOPLE, None, false).to_string(),
             "collators:pp"
         );
         assert_ne!(
-            Topic::Collators(ChainKey::AH, None),
-            Topic::Collators(ChainKey::PEOPLE, None)
+            Topic::Collators(ChainKey::AH, None, false),
+            Topic::Collators(ChainKey::PEOPLE, None, false)
         );
     }
 

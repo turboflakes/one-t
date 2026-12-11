@@ -540,15 +540,7 @@ pub async fn get_collators_result(
         show_missed_slots,
     );
 
-    // Note: the last block authored is not bound to the session
-    let last_produced: BTreeMap<String, BlockNumber> = redis::cmd("HGETALL")
-        .arg(CacheKey::LastAuthoredBlock(chain_key.clone()))
-        .query_async(&mut *conn)
-        .await
-        .map_err(CacheError::RedisCMDError)?;
-    for collator in result.data.iter_mut().flatten() {
-        collator.lab = last_produced.get(&collator.address).copied();
-    }
+    attach_last_produced(conn, chain_key, &mut result).await?;
 
     // Note: the slot the parachain is in only makes sense for its current session
     if show_slot && current_session == Some(session_index) {
@@ -563,14 +555,93 @@ pub async fn get_collators_result(
     Ok(result)
 }
 
+/// Set the last block produced by each collator.
+/// Note: it is not bound to the session
+async fn attach_last_produced(
+    conn: &mut Connection,
+    chain_key: &ChainKey,
+    result: &mut CollatorsResult,
+) -> Result<(), ApiError> {
+    let last_produced: BTreeMap<String, BlockNumber> = redis::cmd("HGETALL")
+        .arg(CacheKey::LastAuthoredBlock(chain_key.clone()))
+        .query_async(&mut *conn)
+        .await
+        .map_err(CacheError::RedisCMDError)?;
+    for collator in result.data.iter_mut().flatten() {
+        collator.lab = last_produced.get(&collator.address).copied();
+    }
+    Ok(())
+}
+
+/// Get the collators of a parachain in the current relay chain session, the one of the validators.
+/// Note: the slot is not set, and `session` is the relay chain one
+pub async fn get_relay_session_collators_result(
+    conn: &mut Connection,
+    chain_key: &ChainKey,
+    show_stats: bool,
+) -> Result<CollatorsResult, ApiError> {
+    let session: EpochIndex = redis::cmd("GET")
+        .arg(CacheKey::SessionByIndex(Index::Current))
+        .query_async::<Option<EpochIndex>>(&mut *conn)
+        .await
+        .map_err(CacheError::RedisCMDError)?
+        .unwrap_or_default();
+
+    let data = read_collator_records(
+        conn,
+        CacheKey::CollatorKeysByEpoch(chain_key.clone(), session),
+    )
+    .await?;
+
+    let para_id = get_para_id(conn, chain_key).await?;
+
+    // Note: the stats of a relay chain session are cached by parachain
+    let stats: CollatorSessionStats = if show_stats {
+        redis::cmd("HGET")
+            .arg(CacheKey::CollatorStatsByEpoch(session))
+            .arg(para_id.to_string())
+            .query_async::<Option<String>>(&mut *conn)
+            .await
+            .map_err(CacheError::RedisCMDError)?
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    } else {
+        CollatorSessionStats::default()
+    };
+
+    let mut result = CollatorsResult::new(
+        chain_key.to_string(),
+        para_id,
+        session,
+        stats,
+        data,
+        false,
+        false,
+    );
+    attach_last_produced(conn, chain_key, &mut result).await?;
+    Ok(result)
+}
+
 /// Records of the collators of a parachain session.
 pub async fn get_collator_records(
     conn: &mut Connection,
     chain_key: &ChainKey,
     session: EpochIndex,
 ) -> Result<Vec<CollatorRecord>, ApiError> {
+    read_collator_records(
+        conn,
+        CacheKey::CollatorKeysBySession(chain_key.clone(), session),
+    )
+    .await
+}
+
+/// Records of the collators listed in a set of record keys.
+async fn read_collator_records(
+    conn: &mut Connection,
+    keys: CacheKey,
+) -> Result<Vec<CollatorRecord>, ApiError> {
     let record_keys: Vec<String> = redis::cmd("SMEMBERS")
-        .arg(CacheKey::CollatorKeysBySession(chain_key.clone(), session))
+        .arg(keys)
         .query_async(&mut *conn)
         .await
         .map_err(CacheError::RedisCMDError)?;

@@ -20,9 +20,10 @@
 // SOFTWARE.
 
 use crate::error::ApiError;
-use crate::helpers::respond_json;
+use crate::{handlers::validators::points_shares, helpers::respond_json};
 use actix_web::web::Json;
 use onet_config::CONFIG;
+use onet_records::PointsShares;
 use serde::{Deserialize, Serialize};
 use std::env;
 
@@ -43,4 +44,37 @@ pub async fn get_info() -> Result<Json<InfoResponse>, ApiError> {
         api_path: "/api/v1".into(),
         chain_name: config.chain_name,
     })
+}
+
+#[derive(Debug, Serialize)]
+pub struct PointsSharesResult {
+    pub points_shares: PointsShares,
+}
+
+/// Handler to get the shares of the points by chain of the network, in parts per 1000
+pub async fn get_points_shares() -> Result<Json<PointsSharesResult>, ApiError> {
+    respond_json(PointsSharesResult {
+        points_shares: points_shares(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn points_shares_are_by_para_id() {
+        let json = serde_json::to_string(&PointsSharesResult {
+            points_shares: PointsShares {
+                relay: 440,
+                paras: BTreeMap::from([(1000, 220), (1004, 220), (1010, 120)]),
+            },
+        })
+        .unwrap();
+        assert_eq!(
+            json,
+            r#"{"points_shares":{"relay":440,"paras":{"1000":220,"1004":220,"1010":120}}}"#
+        );
+    }
 }
