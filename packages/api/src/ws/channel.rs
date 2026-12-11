@@ -38,7 +38,7 @@ use crate::{
 };
 use actix::prelude::*;
 use onet_cache::{
-    cache_latest_pushed_block_by_key, cache_latest_pushed_block_v2,
+    cache_latest_pushed_block_by_key,
     provider::{get_conn, RedisPool},
     types::{CacheKey, ChainKey, Index, Verbosity},
 };
@@ -92,35 +92,87 @@ fn author_suffix(author: bool) -> &'static str {
     }
 }
 
-/// Key of the cursor of the finalized blocks of a chain sent to a client
-fn finalized_pushed_key(chain_key: &ChainKey, stats: bool, author: bool) -> String {
-    let stats = if stats { ":stats" } else { "" };
-    let cache_key = CacheKey::FinalizedBlock(chain_key.clone());
-    format!("{}{}{}", cache_key, stats, author_suffix(author))
-}
-
-/// Key of the cursor of the best blocks of a chain sent to a client
-fn best_pushed_key(chain_key: &ChainKey, author: bool) -> String {
-    let cache_key = CacheKey::BestBlock(chain_key.clone());
-    format!("{}{}", cache_key, author_suffix(author))
+/// Finalized block of the relay chain, none if the data of it was already sent to the client
+async fn new_finalized_block(
+    conn: &mut Connection,
+    client_id: ClientId,
+    pushed_key: &str,
+) -> Result<Option<BlockNumber>, ApiError> {
+    let finalized_block = redis::cmd("GET")
+        .arg(CacheKey::FinalizedBlock(ChainKey::RC))
+        .query_async::<Option<BlockNumber>>(conn)
+        .await
+        .map_err(onet_cache::error::CacheError::RedisCMDError)?;
+    let pushed_block = redis::cmd("GET")
+        .arg(CacheKey::PushedBlockByClientIdV2(
+            pushed_key.to_string(),
+            client_id,
+        ))
+        .query_async::<Option<BlockNumber>>(conn)
+        .await
+        .map_err(onet_cache::error::CacheError::RedisCMDError)?;
+    Ok(finalized_block.filter(|block| pushed_block != Some(*block)))
 }
 
 impl Topic {
-    /// Keys of the cursors of the blocks sent to the clients of the topic
-    fn block_pushed_keys(&self) -> Vec<String> {
+    /// Name of the cursor with the last block, or session, sent to a client of the topic.
+    /// Note: topics that follow the same data have their own name, so they do not mark it as sent
+    /// for each other. `block` and `new_session` have no cursor, their name is not used
+    fn pushed_key(&self) -> String {
         match self {
             Self::FinalizedBlock(_, chain_key, stats, author) => {
                 let chain_key = chain_key.clone().unwrap_or(ChainKey::RC);
                 // Note: the relay chain blocks have a single cursor, with or without stats
-                let stats = *stats && chain_key != ChainKey::RC;
-                vec![finalized_pushed_key(&chain_key, stats, *author)]
+                let stats = match *stats && chain_key != ChainKey::RC {
+                    true => ":stats",
+                    false => "",
+                };
+                let cache_key = CacheKey::FinalizedBlock(chain_key);
+                format!("{}{}{}", cache_key, stats, author_suffix(*author))
             }
             Self::BestBlock(chain_key, author) => {
-                let chain_key = chain_key.clone().unwrap_or(ChainKey::RC);
-                vec![best_pushed_key(&chain_key, *author)]
+                let cache_key = CacheKey::BestBlock(chain_key.clone().unwrap_or(ChainKey::RC));
+                format!("{}{}", cache_key, author_suffix(*author))
             }
-            _ => Vec::new(),
+            Self::Block(..) | Self::NewSession(None) => self.to_string(),
+            Self::NewSession(Some(chain_key)) => {
+                format!(
+                    "{}:new_session",
+                    CacheKey::CollatorLastBlock(chain_key.clone())
+                )
+            }
+            Self::CurrentSession(None) => CacheKey::SessionByIndex(Index::Current).to_string(),
+            Self::CurrentSession(Some(chain_key)) => {
+                format!("{}:session", CacheKey::CollatorLastBlock(chain_key.clone()))
+            }
+            Self::Validator(_) | Self::ParaAuthorities(..) | Self::Parachains(_) => {
+                format!("{}:{}", CacheKey::FinalizedBlock(ChainKey::RC), self)
+            }
+            Self::Collators(chain_key, ..) => {
+                format!(
+                    "{}:{}",
+                    CacheKey::CollatorLastBlock(chain_key.clone()),
+                    self
+                )
+            }
+            Self::Collator(chain_key, stash) => {
+                format!(
+                    "{}:{}",
+                    CacheKey::CollatorLastBlock(chain_key.clone()),
+                    stash
+                )
+            }
+            Self::Slot(chain_key) => {
+                format!("{}:slot", CacheKey::CollatorLiveSlot(chain_key.clone()))
+            }
         }
+    }
+
+    /// Whether the cursor of a client is deleted when it unsubscribes, so subscribing again
+    /// sends the latest data straight away.
+    /// Note: `new_session` and `slot` keep it, to send what changed since the client left
+    fn deletes_pushed_key(&self) -> bool {
+        !matches!(self, Self::Block(..) | Self::NewSession(_) | Self::Slot(_))
     }
 }
 
@@ -280,6 +332,7 @@ impl Channel {
         let config = CONFIG.clone();
         let mut conn = get_conn(cache).await?;
 
+        let pushed_key = topic.pushed_key();
         match &topic {
             Topic::FinalizedBlock(number_previous_sessions, chain_key, stats, author) => {
                 Self::handle_finalized_blocks(
@@ -290,6 +343,7 @@ impl Channel {
                     chain_key.as_ref(),
                     *stats,
                     *author,
+                    pushed_key,
                     act,
                 )
                 .await?
@@ -301,40 +355,55 @@ impl Channel {
                     client_id,
                     only_chain_key,
                     *author,
+                    pushed_key,
                     act,
                 )
                 .await?
             }
             Topic::NewSession(None) => Self::handle_new_session(&mut conn, act).await?,
             Topic::NewSession(Some(chain_key)) => {
-                Self::handle_new_para_session(&mut conn, &config, client_id, chain_key, act).await?
+                Self::handle_new_para_session(
+                    &mut conn, &config, client_id, pushed_key, chain_key, act,
+                )
+                .await?
             }
             Topic::CurrentSession(None) => {
-                Self::handle_current_session(&mut conn, &config, client_id, act).await?
+                Self::handle_current_session(&mut conn, &config, client_id, pushed_key, act).await?
             }
             Topic::CurrentSession(Some(chain_key)) => {
-                Self::handle_current_para_session(&mut conn, &config, client_id, chain_key, act)
-                    .await?
+                Self::handle_current_para_session(
+                    &mut conn, &config, client_id, pushed_key, chain_key, act,
+                )
+                .await?
             }
             Topic::Validator(account) => {
-                Self::handle_validator(&mut conn, client_id, account, act).await?
+                Self::handle_validator(&mut conn, &config, client_id, pushed_key, account, act)
+                    .await?
             }
             Topic::ParaAuthorities(index, verbosity) => {
-                Self::handle_para_authorities(&mut conn, client_id, *index, verbosity, act).await?
+                Self::handle_para_authorities(
+                    &mut conn, &config, client_id, pushed_key, *index, verbosity, act,
+                )
+                .await?
             }
             Topic::Parachains(index) => {
-                Self::handle_parachains(&mut conn, client_id, *index, act).await?
+                Self::handle_parachains(&mut conn, &config, client_id, pushed_key, *index, act)
+                    .await?
             }
             Topic::Slot(chain_key) => {
-                Self::handle_slot(&mut conn, &config, client_id, chain_key, act).await?
+                Self::handle_slot(&mut conn, &config, client_id, pushed_key, chain_key, act).await?
             }
             Topic::Collator(chain_key, account) => {
-                Self::handle_collator(&mut conn, &config, client_id, chain_key, account, act)
-                    .await?
+                Self::handle_collator(
+                    &mut conn, &config, client_id, pushed_key, chain_key, account, act,
+                )
+                .await?
             }
             Topic::Collators(chain_key, kind, relay) => {
-                Self::handle_collators(&mut conn, &config, client_id, chain_key, *kind, *relay, act)
-                    .await?
+                Self::handle_collators(
+                    &mut conn, &config, client_id, pushed_key, chain_key, *kind, *relay, act,
+                )
+                .await?
             }
             _ => return Ok(()),
         }
@@ -350,6 +419,7 @@ impl Channel {
         only_chain_key: Option<&ChainKey>,
         with_stats: bool,
         with_author: bool,
+        pushed_key: String,
         act: &Channel,
     ) -> Result<(), ApiError> {
         // Note: only the relay chain is followed unless a chain is given, so the parachains are explicitly subscribed
@@ -366,6 +436,7 @@ impl Channel {
                 client_id,
                 number_previous_sessions,
                 with_author,
+                pushed_key.clone(),
                 act,
             )
             .await?;
@@ -381,6 +452,7 @@ impl Channel {
                     chain_key,
                     with_stats,
                     with_author,
+                    pushed_key.clone(),
                     act,
                 )
                 .await?;
@@ -396,11 +468,10 @@ impl Channel {
         client_id: ClientId,
         number_previous_sessions: u8,
         with_author: bool,
+        relay_pushed_key: String,
         act: &Channel,
     ) -> Result<(), ApiError> {
         let chain_key = ChainKey::RC;
-        // Note: with and without authors are different subscriptions, so each has its own cursor
-        let relay_pushed_key = finalized_pushed_key(&chain_key, false, with_author);
         if let Ok(finalized_block_number) = redis::cmd("GET")
             .arg(CacheKey::FinalizedBlock(chain_key.clone()))
             .query_async::<BlockNumber>(conn)
@@ -560,10 +631,9 @@ impl Channel {
         chain_key: ChainKey,
         with_stats: bool,
         with_author: bool,
+        pushed_key: String,
         act: &Channel,
     ) -> Result<(), ApiError> {
-        // Note: with and without stats are different subscriptions, so each has its own cursor
-        let pushed_key = finalized_pushed_key(&chain_key, with_stats, with_author);
         if let Ok(Some(block_number)) = redis::cmd("GET")
             .arg(CacheKey::FinalizedBlock(chain_key.clone()))
             .query_async::<Option<BlockNumber>>(conn)
@@ -628,6 +698,7 @@ impl Channel {
         client_id: ClientId,
         only_chain_key: &Option<ChainKey>,
         with_author: bool,
+        pushed_key: String,
         act: &Channel,
     ) -> Result<(), ApiError> {
         for chain_key in [
@@ -644,7 +715,6 @@ impl Channel {
             if !follows {
                 continue;
             }
-            let pushed_key = best_pushed_key(&chain_key, with_author);
             if let Ok(Some(block_number)) = redis::cmd("GET")
                 .arg(CacheKey::BestBlock(chain_key.clone()))
                 .query_async::<Option<BlockNumber>>(conn)
@@ -760,6 +830,7 @@ impl Channel {
         conn: &mut Connection,
         config: &Config,
         client_id: ClientId,
+        pushed_key: String,
         act: &Channel,
     ) -> Result<(), ApiError> {
         let cache_key = CacheKey::SessionByIndex(Index::Current);
@@ -773,7 +844,7 @@ impl Channel {
         };
         let pushed_block = redis::cmd("GET")
             .arg(CacheKey::PushedBlockByClientIdV2(
-                cache_key.to_string(),
+                pushed_key.clone(),
                 client_id,
             ))
             .query_async::<Option<BlockNumber>>(conn)
@@ -804,7 +875,8 @@ impl Channel {
         act.reply_message(client_id, &serialized);
 
         if let Err(e) =
-            cache_latest_pushed_block_v2(conn, config, &client_id, cache_key, finalized_block).await
+            cache_latest_pushed_block_by_key(conn, config, &client_id, pushed_key, finalized_block)
+                .await
         {
             warn!("Cache PushedBlock failed with error: {:?}", e);
         }
@@ -816,6 +888,7 @@ impl Channel {
         conn: &mut Connection,
         config: &Config,
         client_id: ClientId,
+        pushed_key: String,
         chain_key: &ChainKey,
         act: &Channel,
     ) -> Result<(), ApiError> {
@@ -829,8 +902,6 @@ impl Channel {
         else {
             return Ok(());
         };
-        // Note: collators and sessions of a parachain have their own cursor
-        let pushed_key = format!("{}:session", block_key);
         let pushed_block = redis::cmd("GET")
             .arg(CacheKey::PushedBlockByClientIdV2(
                 pushed_key.clone(),
@@ -873,6 +944,7 @@ impl Channel {
         conn: &mut Connection,
         config: &Config,
         client_id: ClientId,
+        pushed_key: String,
         chain_key: &ChainKey,
         act: &Channel,
     ) -> Result<(), ApiError> {
@@ -881,10 +953,6 @@ impl Channel {
             return Ok(());
         };
         // Note: the cursor has the last session sent to the client, as the block cursors do
-        let pushed_key = format!(
-            "{}:new_session",
-            CacheKey::CollatorLastBlock(chain_key.clone())
-        );
         let pushed_session = redis::cmd("GET")
             .arg(CacheKey::PushedBlockByClientIdV2(
                 pushed_key.clone(),
@@ -923,212 +991,177 @@ impl Channel {
         Ok(())
     }
 
+    /// Send the validator in the current session, when a new finalized block was followed
     async fn handle_validator(
         conn: &mut Connection,
+        config: &Config,
         client_id: ClientId,
+        pushed_key: String,
         account: &SS58,
         act: &Channel,
     ) -> Result<(), ApiError> {
-        let cache_key = CacheKey::FinalizedBlock(ChainKey::RC);
-        if let Ok(finalized_block_number) = redis::cmd("GET")
-            .arg(cache_key.to_string())
-            .query_async::<BlockNumber>(conn)
+        let Some(finalized_block) = new_finalized_block(conn, client_id, &pushed_key).await? else {
+            return Ok(());
+        };
+        let Some(current_session) = redis::cmd("GET")
+            .arg(CacheKey::SessionByIndex(Index::Str(String::from(
+                "current",
+            ))))
+            .query_async::<Option<EpochIndex>>(conn)
             .await
-        {
-            if let Ok(pushed_block_number) = redis::cmd("GET")
-                .arg(CacheKey::PushedBlockByClientIdV2(
-                    cache_key.to_string(),
-                    client_id,
-                ))
-                .query_async::<BlockNumber>(conn)
+            .map_err(onet_cache::error::CacheError::RedisCMDError)?
+        else {
+            return Ok(());
+        };
+        let authority_key_data = redis::cmd("HGETALL")
+            .arg(CacheKey::AuthorityKeyByAccountAndSession(
+                AccountId32::from_str(account).unwrap(),
+                current_session,
+            ))
+            .query_async::<AuthorityKeyCache>(conn)
+            .await
+            .map_err(onet_cache::error::CacheError::RedisCMDError)?;
+        if authority_key_data.is_empty() {
+            return Ok(());
+        }
+        let key: AuthorityKey = authority_key_data.into();
+
+        let mut data = redis::cmd("HGETALL")
+            .arg(key.to_string())
+            .query_async::<CacheMap>(conn)
+            .await
+            .map_err(onet_cache::error::CacheError::RedisCMDError)?;
+        for verbosity in [Verbosity::Stats, Verbosity::Summary] {
+            if let Ok(tmp) = redis::cmd("HGETALL")
+                .arg(CacheKey::AuthorityRecordVerbose(key.to_string(), verbosity))
+                .query_async::<CacheMap>(conn)
                 .await
             {
-                // Note: if latest pushed block equals finalized block in cache
-                // just send latest cached data.
-                if pushed_block_number == finalized_block_number {
-                    if let Ok(current_session) = redis::cmd("GET")
-                        .arg(CacheKey::SessionByIndex(Index::Str(String::from(
-                            "current",
-                        ))))
-                        .query_async::<EpochIndex>(conn)
-                        .await
-                    {
-                        if let Ok(data) = redis::cmd("HGETALL")
-                            .arg(CacheKey::AuthorityKeyByAccountAndSession(
-                                AccountId32::from_str(account).unwrap(),
-                                current_session,
-                            ))
-                            .query_async::<AuthorityKeyCache>(conn)
-                            .await
-                        {
-                            if !data.is_empty() {
-                                let key: AuthorityKey = data.into();
-
-                                if let Ok(mut data) = redis::cmd("HGETALL")
-                                    .arg(key.to_string())
-                                    .query_async::<CacheMap>(conn)
-                                    .await
-                                {
-                                    if let Ok(tmp) = redis::cmd("HGETALL")
-                                        .arg(CacheKey::AuthorityRecordVerbose(
-                                            key.to_string(),
-                                            Verbosity::Stats,
-                                        ))
-                                        .query_async::<CacheMap>(conn)
-                                        .await
-                                    {
-                                        data.extend(tmp);
-                                    }
-                                    if let Ok(tmp) = redis::cmd("HGETALL")
-                                        .arg(CacheKey::AuthorityRecordVerbose(
-                                            key.to_string(),
-                                            Verbosity::Summary,
-                                        ))
-                                        .query_async::<CacheMap>(conn)
-                                        .await
-                                    {
-                                        data.extend(tmp);
-                                    }
-                                    data.insert(
-                                        String::from("session"),
-                                        current_session.to_string(),
-                                    );
-                                    let mut result = ValidatorResult::from(data);
-                                    // Note: the slot is not cached, a failure only omits it
-                                    if let Err(e) = attach_collation_live(
-                                        conn,
-                                        std::slice::from_mut(&mut result),
-                                    )
-                                    .await
-                                    {
-                                        warn!("Collation live slot not attached: {:?}", e);
-                                    }
-                                    if let Err(e) = attach_last_authored_block(
-                                        conn,
-                                        std::slice::from_mut(&mut result),
-                                    )
-                                    .await
-                                    {
-                                        warn!("Last authored block not attached: {:?}", e);
-                                    }
-                                    let resp = WsResponseMessage {
-                                        r#type: String::from("validator"),
-                                        result,
-                                    };
-                                    let serialized = serde_json::to_string(&resp).unwrap();
-                                    act.publish_message(&serialized, 0);
-                                }
-                            }
-                        }
-                    }
-                }
+                data.extend(tmp);
             }
         }
+        data.insert(String::from("session"), current_session.to_string());
+        let mut result = ValidatorResult::from(data);
+        // Note: the slot is not cached, a failure only omits it
+        if let Err(e) = attach_collation_live(conn, std::slice::from_mut(&mut result)).await {
+            warn!("Collation live slot not attached: {:?}", e);
+        }
+        if let Err(e) = attach_last_authored_block(conn, std::slice::from_mut(&mut result)).await {
+            warn!("Last authored block not attached: {:?}", e);
+        }
+        let resp = WsResponseMessage {
+            r#type: String::from("validator"),
+            result,
+        };
+        let serialized = serde_json::to_string(&resp).unwrap();
+        // Note: only this client is waiting for this block
+        act.reply_message(client_id, &serialized);
 
+        if let Err(e) =
+            cache_latest_pushed_block_by_key(conn, config, &client_id, pushed_key, finalized_block)
+                .await
+        {
+            warn!("Cache PushedBlock failed with error: {:?}", e);
+        }
         Ok(())
     }
 
+    /// Send the para authorities of a session, when a new finalized block was followed
     async fn handle_para_authorities(
         conn: &mut Connection,
+        config: &Config,
         client_id: ClientId,
+        pushed_key: String,
         index: EpochIndex,
         verbosity: &Verbosity,
         act: &Channel,
     ) -> Result<(), ApiError> {
-        let cache_key = CacheKey::FinalizedBlock(ChainKey::RC);
-        if let Ok(finalized_block_number) = redis::cmd("GET")
-            .arg(cache_key.to_string())
-            .query_async::<BlockNumber>(conn)
+        let Some(finalized_block) = new_finalized_block(conn, client_id, &pushed_key).await? else {
+            return Ok(());
+        };
+        let authority_keys = redis::cmd("SMEMBERS")
+            .arg(CacheKey::AuthorityKeysBySessionParaOnly(index))
+            .query_async::<Vec<String>>(conn)
             .await
-        {
-            if let Ok(pushed_block_number) = redis::cmd("GET")
-                .arg(CacheKey::PushedBlockByClientIdV2(
-                    cache_key.to_string(),
-                    client_id,
-                ))
-                .query_async::<BlockNumber>(conn)
+            .map_err(onet_cache::error::CacheError::RedisCMDError)?;
+        if authority_keys.is_empty() {
+            return Ok(());
+        }
+        let mut data: Vec<ValidatorResult> = Vec::new();
+        for key in authority_keys.iter() {
+            if let Ok(mut auth) = redis::cmd("HGETALL")
+                .arg(key)
+                .query_async::<CacheMap>(conn)
                 .await
             {
-                // Note: if latest pushed block equals finalized block in cache
-                // just send latest cached data.
-                if pushed_block_number == finalized_block_number {
-                    if let Ok(authority_keys) = redis::cmd("SMEMBERS")
-                        .arg(CacheKey::AuthorityKeysBySessionParaOnly(index))
-                        .query_async::<Vec<String>>(conn)
-                        .await
-                    {
-                        if !authority_keys.is_empty() {
-                            let mut data: Vec<ValidatorResult> = Vec::new();
-                            for key in authority_keys.iter() {
-                                if let Ok(mut auth) = redis::cmd("HGETALL")
-                                    .arg(key)
-                                    .query_async::<CacheMap>(conn)
-                                    .await
-                                {
-                                    // Extend with requested verbosity data
-                                    if let Ok(tmp) = redis::cmd("HGETALL")
-                                        .arg(CacheKey::AuthorityRecordVerbose(
-                                            key.to_string(),
-                                            verbosity.clone(),
-                                        ))
-                                        .query_async::<CacheMap>(conn)
-                                        .await
-                                    {
-                                        auth.extend(tmp);
-                                    }
-                                    // NOTE: discovery data is only updated once very X sessions
-                                    // until there is a strong reason to update this data over socket
-                                    // it will remain commented out
-                                    //
-                                    // let attempts = config
-                                    //     .discovery_epoch_rate
-                                    //     * config.discovery_history_attempts;
-                                    // if let Ok(discovery) =
-                                    //     get_discovery_data(
-                                    //         key,
-                                    //         &mut conn,
-                                    //         attempts.try_into().unwrap(),
-                                    //         None,
-                                    //     )
-                                    //     .await
-                                    // {
-                                    //     if !discovery.is_empty() {
-                                    //         auth.extend(discovery);
-                                    //     }
-                                    // }
-                                    data.push(auth.into());
-                                }
-                            }
-                            // Note: the slot is not cached, a failure only omits it
-                            if let Err(e) = attach_collation_live(conn, &mut data).await {
-                                warn!("Collation live slot not attached: {:?}", e);
-                            }
-                            if let Err(e) = attach_last_authored_block(conn, &mut data).await {
-                                warn!("Last authored block not attached: {:?}", e);
-                            }
-                            let resp = WsResponseMessage {
-                                r#type: String::from("validators"),
-                                result: ValidatorsResult {
-                                    session: index,
-                                    data,
-                                },
-                            };
-                            let serialized = serde_json::to_string(&resp).unwrap();
-                            act.publish_message(&serialized, 0);
-                        }
-                    }
+                // Extend with requested verbosity data
+                if let Ok(tmp) = redis::cmd("HGETALL")
+                    .arg(CacheKey::AuthorityRecordVerbose(
+                        key.to_string(),
+                        verbosity.clone(),
+                    ))
+                    .query_async::<CacheMap>(conn)
+                    .await
+                {
+                    auth.extend(tmp);
                 }
+                // NOTE: discovery data is only updated once very X sessions
+                // until there is a strong reason to update this data over socket
+                // it will remain commented out
+                //
+                // let attempts = config
+                //     .discovery_epoch_rate
+                //     * config.discovery_history_attempts;
+                // if let Ok(discovery) =
+                //     get_discovery_data(
+                //         key,
+                //         &mut conn,
+                //         attempts.try_into().unwrap(),
+                //         None,
+                //     )
+                //     .await
+                // {
+                //     if !discovery.is_empty() {
+                //         auth.extend(discovery);
+                //     }
+                // }
+                data.push(auth.into());
             }
         }
+        // Note: the slot is not cached, a failure only omits it
+        if let Err(e) = attach_collation_live(conn, &mut data).await {
+            warn!("Collation live slot not attached: {:?}", e);
+        }
+        if let Err(e) = attach_last_authored_block(conn, &mut data).await {
+            warn!("Last authored block not attached: {:?}", e);
+        }
+        let resp = WsResponseMessage {
+            r#type: String::from("validators"),
+            result: ValidatorsResult {
+                session: index,
+                data,
+            },
+        };
+        let serialized = serde_json::to_string(&resp).unwrap();
+        // Note: only this client is waiting for this block
+        act.reply_message(client_id, &serialized);
 
+        if let Err(e) =
+            cache_latest_pushed_block_by_key(conn, config, &client_id, pushed_key, finalized_block)
+                .await
+        {
+            warn!("Cache PushedBlock failed with error: {:?}", e);
+        }
         Ok(())
     }
 
     /// Send the collators of the current session of a parachain, when a new block was followed
+    #[allow(clippy::too_many_arguments)]
     async fn handle_collators(
         conn: &mut Connection,
         config: &Config,
         client_id: ClientId,
+        pushed_key: String,
         chain_key: &ChainKey,
         kind: Option<CollatorKind>,
         relay: bool,
@@ -1144,12 +1177,6 @@ impl Channel {
         else {
             return Ok(());
         };
-        // Note: each topic is followed on its own, so it has its own cursor
-        let pushed_key = format!(
-            "{}:{}",
-            cache_key,
-            Topic::Collators(chain_key.clone(), kind, relay)
-        );
         let pushed_block = redis::cmd("GET")
             .arg(CacheKey::PushedBlockByClientIdV2(
                 pushed_key.clone(),
@@ -1203,6 +1230,7 @@ impl Channel {
         conn: &mut Connection,
         config: &Config,
         client_id: ClientId,
+        pushed_key: String,
         chain_key: &ChainKey,
         stash: &SS58,
         act: &Channel,
@@ -1221,7 +1249,6 @@ impl Channel {
             return Ok(());
         };
         // Note: each collator is followed on its own, so it has its own cursor
-        let pushed_key = format!("{}:{}", cache_key, stash);
         let pushed_block = redis::cmd("GET")
             .arg(CacheKey::PushedBlockByClientIdV2(
                 pushed_key.clone(),
@@ -1260,6 +1287,7 @@ impl Channel {
         conn: &mut Connection,
         config: &Config,
         client_id: ClientId,
+        pushed_key: String,
         chain_key: &ChainKey,
         act: &Channel,
     ) -> Result<(), ApiError> {
@@ -1271,7 +1299,6 @@ impl Channel {
             return Ok(());
         };
         // Note: the last parachain block of the slot is the cursor
-        let pushed_key = format!("{}:slot", CacheKey::CollatorLiveSlot(chain_key.clone()));
         let pushed_block = redis::cmd("GET")
             .arg(CacheKey::PushedBlockByClientIdV2(
                 pushed_key.clone(),
@@ -1314,46 +1341,40 @@ impl Channel {
         Ok(())
     }
 
+    /// Send the parachains of a session, when a new finalized block was followed
     async fn handle_parachains(
         conn: &mut Connection,
+        config: &Config,
         client_id: ClientId,
+        pushed_key: String,
         index: EpochIndex,
         act: &Channel,
     ) -> Result<(), ApiError> {
-        let cache_key = CacheKey::FinalizedBlock(ChainKey::RC);
-        if let Ok(finalized_block_number) = redis::cmd("GET")
-            .arg(cache_key.to_string())
-            .query_async::<BlockNumber>(conn)
+        let Some(finalized_block) = new_finalized_block(conn, client_id, &pushed_key).await? else {
+            return Ok(());
+        };
+        let mut data = redis::cmd("HGETALL")
+            .arg(CacheKey::ParachainsBySession(index))
+            .query_async::<CacheMap>(conn)
             .await
-        {
-            if let Ok(pushed_block_number) = redis::cmd("GET")
-                .arg(CacheKey::PushedBlockByClientIdV2(
-                    cache_key.to_string(),
-                    client_id,
-                ))
-                .query_async::<BlockNumber>(conn)
+            .map_err(onet_cache::error::CacheError::RedisCMDError)?;
+        if data.is_empty() {
+            return Ok(());
+        }
+        data.insert(String::from("session"), index.to_string());
+        let resp = WsResponseMessage {
+            r#type: String::from("parachains"),
+            result: ParachainsResult::from(data),
+        };
+        let serialized = serde_json::to_string(&resp).unwrap();
+        // Note: only this client is waiting for this block
+        act.reply_message(client_id, &serialized);
+
+        if let Err(e) =
+            cache_latest_pushed_block_by_key(conn, config, &client_id, pushed_key, finalized_block)
                 .await
-            {
-                // Note: if latest pushed block equals finalized block in cache
-                // just send latest cached data.
-                if pushed_block_number == finalized_block_number {
-                    if let Ok(mut data) = redis::cmd("HGETALL")
-                        .arg(CacheKey::ParachainsBySession(index))
-                        .query_async::<CacheMap>(conn)
-                        .await
-                    {
-                        if !data.is_empty() {
-                            data.insert(String::from("session"), index.to_string());
-                            let resp = WsResponseMessage {
-                                r#type: String::from("parachains"),
-                                result: ParachainsResult::from(data),
-                            };
-                            let serialized = serde_json::to_string(&resp).unwrap();
-                            act.publish_message(&serialized, 0);
-                        }
-                    }
-                }
-            }
+        {
+            warn!("Cache PushedBlock failed with error: {:?}", e);
         }
         Ok(())
     }
@@ -1525,21 +1546,18 @@ impl Handler<Unsubscribe> for Channel {
         }
         if removed {
             info!("session {} unsubscribed from channel {}", id, self.topic);
-            // delete the cursors of the client, so a new subscription starts from the latest block
-            let pushed_keys = self.topic.block_pushed_keys();
-            if !pushed_keys.is_empty() {
+            // delete the cursor of the client, so a new subscription starts from the latest data
+            if self.topic.deletes_pushed_key() {
                 let cache = self.cache.clone();
+                let cache_key = CacheKey::PushedBlockByClientIdV2(self.topic.pushed_key(), id);
                 let future = async move {
                     if let Ok(mut conn) = get_conn(&cache).await {
-                        for key in pushed_keys {
-                            let cache_key = CacheKey::PushedBlockByClientIdV2(key, id);
-                            if let Err(e) = redis::cmd("DEL")
-                                .arg(cache_key.clone())
-                                .query_async::<u8>(&mut conn as &mut Connection)
-                                .await
-                            {
-                                warn!("DEL cache key {} failed with error: {:?}", cache_key, e);
-                            }
+                        if let Err(e) = redis::cmd("DEL")
+                            .arg(cache_key.clone())
+                            .query_async::<u8>(&mut conn as &mut Connection)
+                            .await
+                        {
+                            warn!("DEL cache key {} failed with error: {:?}", cache_key, e);
                         }
                     }
                 };
@@ -1554,21 +1572,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn block_topics_have_the_cursors_to_delete() {
-        let keys = |topic: Topic| topic.block_pushed_keys();
-        assert_eq!(keys(Topic::BestBlock(None, false)), ["rc:best"]);
+    fn each_topic_has_its_own_cursor() {
+        let key = |topic: Topic| topic.pushed_key();
+        assert_eq!(key(Topic::BestBlock(None, false)), "rc:best");
         assert_eq!(
-            keys(Topic::BestBlock(Some(ChainKey::AH), true)),
-            ["ah:best:author"]
+            key(Topic::BestBlock(Some(ChainKey::AH), true)),
+            "ah:best:author"
         );
         assert_eq!(
-            keys(Topic::FinalizedBlock(1, None, true, false)),
-            ["rc:finalized"]
+            key(Topic::FinalizedBlock(1, None, true, false)),
+            "rc:finalized"
         );
         assert_eq!(
-            keys(Topic::FinalizedBlock(0, Some(ChainKey::AH), true, true)),
-            ["ah:finalized:stats:author"]
+            key(Topic::FinalizedBlock(0, Some(ChainKey::AH), true, true)),
+            "ah:finalized:stats:author"
         );
-        assert!(keys(Topic::Block(1, false)).is_empty());
+        // topics that follow the same finalized block
+        let summary = key(Topic::ParaAuthorities(7, Verbosity::Summary));
+        let stats = key(Topic::ParaAuthorities(7, Verbosity::Stats));
+        assert_ne!(summary, stats);
+        assert_ne!(summary, "rc:finalized");
+        // topics that follow the same parachain block
+        let collators = key(Topic::Collators(ChainKey::AH, None, false));
+        let relay = key(Topic::Collators(ChainKey::AH, None, true));
+        assert_ne!(collators, relay);
+        assert_ne!(collators, key(Topic::CurrentSession(Some(ChainKey::AH))));
+    }
+
+    #[test]
+    fn cursors_are_kept_if_what_changed_is_sent_later() {
+        assert!(Topic::Parachains(7).deletes_pushed_key());
+        assert!(Topic::Collators(ChainKey::AH, None, true).deletes_pushed_key());
+        assert!(!Topic::Slot(ChainKey::AH).deletes_pushed_key());
+        assert!(!Topic::NewSession(Some(ChainKey::AH)).deletes_pushed_key());
+        assert!(!Topic::Block(1, false).deletes_pushed_key());
     }
 }
