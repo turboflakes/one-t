@@ -1608,7 +1608,7 @@ fn weight_at(index: usize, len: usize) -> f64 {
 }
 
 /// Shares of the points by chain, as configured
-fn points_shares() -> PointsShares {
+pub(crate) fn points_shares() -> PointsShares {
     PointsShares {
         relay: CONFIG.relay_points_share,
         paras: BTreeMap::from([

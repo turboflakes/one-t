@@ -272,7 +272,7 @@ pub fn weighted_mcr(sessions: impl IntoIterator<Item = (f64, u32, u32)>) -> Opti
 
 /// Shares of the grades by chain, used to weight the collation of a validator.
 /// Configured in parts per 1000.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct PointsShares {
     pub relay: u32,
     pub paras: BTreeMap<ParaId, u32>,

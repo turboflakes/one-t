@@ -27,7 +27,7 @@ use crate::handlers::{
         get_collators,
     },
     health::get_health,
-    info::get_info,
+    info::{get_info, get_points_shares},
     parachains::get_parachains,
     pool::{get_pool, get_pools},
     predictions::{
@@ -58,6 +58,8 @@ pub fn routes(cfg: &mut web::ServiceConfig) {
             web::scope("/api/v1")
                 // API info
                 .route("", web::get().to(get_info))
+                // POINTS SHARES route
+                .route("/points_shares", web::get().to(get_points_shares))
                 // WEBSOCKET route
                 .route("/ws", web::get().to(init))
                 // SESSION routes
