@@ -175,6 +175,10 @@ pub struct Params {
     // Note: `show_profile` is deprecated, use `profile`
     #[serde(default, alias = "show_profile")]
     profile: bool,
+    // collation_stats indicates whether the collation stats by parachain of each validator should be retrieved or not, default false
+    // Note: they are part of the session stats, so `stats` retrieves them too
+    #[serde(default)]
+    collation_stats: bool,
     // preds indicates whether predictions should be attached to the validator or not, default false
     // Note: `show_preds` is deprecated, use `preds`
     #[serde(default, alias = "show_preds")]
@@ -302,6 +306,7 @@ async fn get_session_authorities(
     index: EpochIndex,
     role: Role,
     show_stats: bool,
+    show_collation_stats: bool,
     show_summary: bool,
     show_discovery: bool,
     show_profile: bool,
@@ -352,6 +357,8 @@ async fn get_session_authorities(
                 .await
                 .map_err(CacheError::RedisCMDError)?;
             auth.extend(stats);
+        } else if show_collation_stats {
+            extend_collation_stats(&mut conn, key, &mut auth).await?;
         }
 
         if show_summary {
@@ -542,9 +549,11 @@ async fn get_authority_key_from_stash_and_epoch(
 }
 
 /// Get validator by AuthorityKey
+#[allow(clippy::too_many_arguments)]
 async fn get_validator_by_authority_key(
     auth_key: AuthorityKey,
     show_stats: bool,
+    show_collation_stats: bool,
     show_summary: bool,
     show_discovery: bool,
     show_profile: bool,
@@ -569,6 +578,8 @@ async fn get_validator_by_authority_key(
             .await
             .map_err(CacheError::RedisCMDError)?;
         data.extend(stats);
+    } else if show_collation_stats {
+        extend_collation_stats(&mut conn, &auth_key.to_string(), &mut data).await?;
     }
 
     if show_summary {
@@ -628,11 +639,32 @@ async fn get_validator_by_authority_key(
     Ok(data.into())
 }
 
+/// Add only the collation stats by parachain of an authority, which are part of its stats.
+async fn extend_collation_stats(
+    conn: &mut Connection,
+    authority_key: &str,
+    data: &mut CacheMap,
+) -> Result<(), ApiError> {
+    let stats_key = CacheKey::AuthorityRecordVerbose(authority_key.to_string(), Verbosity::Stats);
+    let collation_stats: Option<String> = redis::cmd("HGET")
+        .arg(stats_key)
+        .arg("collation_stats")
+        .query_async(conn)
+        .await
+        .map_err(CacheError::RedisCMDError)?;
+    if let Some(collation_stats) = collation_stats {
+        data.insert(String::from("collation_stats"), collation_stats);
+    }
+    Ok(())
+}
+
 /// Get validator by stash addresss and index
+#[allow(clippy::too_many_arguments)]
 async fn get_validator_by_stash_and_index(
     stash: AccountId32,
     session_index: EpochIndex,
     show_stats: bool,
+    show_collation_stats: bool,
     show_summary: bool,
     show_discovery: bool,
     hide_address: bool,
@@ -678,6 +710,7 @@ async fn get_validator_by_stash_and_index(
     let data = get_validator_by_authority_key(
         authority_key_data.clone().into(),
         show_stats,
+        show_collation_stats,
         show_summary,
         show_discovery,
         false,
@@ -779,6 +812,7 @@ async fn get_validators_by_params(
                     stash,
                     session_index,
                     params.stats,
+                    params.collation_stats,
                     params.summary,
                     params.discovery,
                     false,
@@ -800,6 +834,7 @@ async fn get_validators_by_params(
                                         let peer_data = get_validator_by_authority_key(
                                             authority_key.clone(),
                                             params.stats,
+                                            params.collation_stats,
                                             params.summary,
                                             params.discovery,
                                             params.profile,
@@ -856,6 +891,7 @@ async fn get_validators_by_params(
                     let val = get_validator_by_authority_key(
                         (*key).clone().into(),
                         params.stats,
+                        params.collation_stats,
                         params.summary,
                         params.discovery,
                         params.profile,
@@ -912,6 +948,7 @@ async fn get_validators_by_params(
                         let val = get_validator_by_authority_key(
                             (*key).clone().into(),
                             params.stats,
+                            false,
                             true,
                             false,
                             true,
@@ -1037,6 +1074,7 @@ async fn get_validators_by_params(
                         if let Ok(mut v) = get_validator_by_authority_key(
                             authority_key,
                             params.stats,
+                            params.collation_stats,
                             params.summary,
                             params.discovery,
                             params.profile,
@@ -1067,6 +1105,7 @@ async fn get_validators_by_params(
         requested_session_index,
         params.role.clone(),
         params.stats,
+        params.collation_stats,
         params.summary,
         params.discovery,
         params.profile,
@@ -1317,6 +1356,7 @@ pub async fn get_validator_by_stash(
         stash,
         session_index,
         params.stats,
+        params.collation_stats,
         params.summary,
         params.discovery,
         false,
@@ -1402,6 +1442,7 @@ pub async fn get_peer_by_authority(
     let data = get_validator_by_authority_key(
         authority_key,
         params.stats,
+        params.collation_stats,
         params.summary,
         params.discovery,
         params.profile,
@@ -1700,6 +1741,7 @@ async fn calculate_validator_grade_by_stash(
                 let (session_data, authority_key) = get_validator_by_stash_and_index(
                     stash,
                     session_index,
+                    false,
                     false,
                     true,
                     false,
