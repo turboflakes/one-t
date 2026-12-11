@@ -25,6 +25,7 @@ use crate::{
     handlers::blocks::get_collation_stats_by_chain,
     handlers::collators::{
         attach_collation_live, find_collator, get_collators_result, get_live_slot, get_para_id,
+        get_relay_session_collators_result,
     },
     handlers::sessions::{get_para_current_session, get_para_session_result, get_session_data},
     handlers::slots::get_closed_slots_since_block,
@@ -75,7 +76,8 @@ pub enum Topic {
     ParaAuthorities(EpochIndex, Verbosity),
     Parachains(EpochIndex),
     // chain and optionally the only kind of collators to send, with nothing else but the collators
-    Collators(ChainKey, Option<CollatorKind>),
+    // true if the collators are of the relay chain session rather than the parachain one
+    Collators(ChainKey, Option<CollatorKind>, bool),
     // only the slot the parachain is in, which changes with every block
     Slot(ChainKey),
     // a collator of a parachain by stash
@@ -152,11 +154,17 @@ impl std::fmt::Display for Topic {
             Self::Validator(account) => write!(f, "v:{}", account),
             Self::ParaAuthorities(index, verbosity) => write!(f, "pas:{}:{}", index, verbosity),
             Self::Parachains(index) => write!(f, "parachains:{}", index),
-            Self::Collators(chain_key, None) => write!(f, "collators:{}", chain_key),
             Self::Slot(chain_key) => write!(f, "slot:{}:current", chain_key),
             Self::Collator(chain_key, account) => write!(f, "collator:{}:{}", chain_key, account),
-            Self::Collators(chain_key, Some(kind)) => {
-                write!(f, "collators:{}:{}", chain_key, kind.code())
+            Self::Collators(chain_key, kind, relay) => {
+                write!(f, "collators:{}", chain_key)?;
+                if let Some(kind) = kind {
+                    write!(f, ":{}", kind.code())?;
+                }
+                if *relay {
+                    write!(f, ":relay")?;
+                }
+                Ok(())
             }
         }
     }
@@ -324,8 +332,9 @@ impl Channel {
                 Self::handle_collator(&mut conn, &config, client_id, chain_key, account, act)
                     .await?
             }
-            Topic::Collators(chain_key, kind) => {
-                Self::handle_collators(&mut conn, &config, client_id, chain_key, *kind, act).await?
+            Topic::Collators(chain_key, kind, relay) => {
+                Self::handle_collators(&mut conn, &config, client_id, chain_key, *kind, *relay, act)
+                    .await?
             }
             _ => return Ok(()),
         }
@@ -1122,6 +1131,7 @@ impl Channel {
         client_id: ClientId,
         chain_key: &ChainKey,
         kind: Option<CollatorKind>,
+        relay: bool,
         act: &Channel,
     ) -> Result<(), ApiError> {
         // Note: the last block followed is written together with the collators
@@ -1134,14 +1144,15 @@ impl Channel {
         else {
             return Ok(());
         };
-        // Note: each kind is followed on its own, so it has its own cursor
-        let pushed_key = match kind {
-            Some(kind) => format!("{}:{}", cache_key, kind.code()),
-            None => cache_key.to_string(),
-        };
+        // Note: each topic is followed on its own, so it has its own cursor
+        let pushed_key = format!(
+            "{}:{}",
+            cache_key,
+            Topic::Collators(chain_key.clone(), kind, relay)
+        );
         let pushed_block = redis::cmd("GET")
             .arg(CacheKey::PushedBlockByClientIdV2(
-                cache_key.to_string(),
+                pushed_key.clone(),
                 client_id,
             ))
             .query_async::<Option<BlockNumber>>(conn)
@@ -1154,16 +1165,20 @@ impl Channel {
 
         // Note: the slot is not sent, it changes with every block and has its own topic.
         // With a kind only the collators of that kind are sent.
-        let mut result = get_collators_result(
-            conn,
-            chain_key,
-            &Index::Current,
-            kind.is_none(),
-            false,
-            false,
-            false,
-        )
-        .await?;
+        let mut result = if relay {
+            get_relay_session_collators_result(conn, chain_key, kind.is_none()).await?
+        } else {
+            get_collators_result(
+                conn,
+                chain_key,
+                &Index::Current,
+                kind.is_none(),
+                false,
+                false,
+                false,
+            )
+            .await?
+        };
         if let Some(kind) = kind {
             result.retain_kind(kind);
         }
