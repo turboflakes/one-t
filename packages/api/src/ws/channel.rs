@@ -1193,7 +1193,15 @@ impl Channel {
         // Note: the slot is not sent, it changes with every block and has its own topic.
         // With a kind only the collators of that kind are sent.
         let mut result = if relay {
-            get_relay_session_collators_result(conn, chain_key, kind.is_none()).await?
+            get_relay_session_collators_result(
+                conn,
+                chain_key,
+                &Index::Current,
+                kind.is_none(),
+                false,
+                false,
+            )
+            .await?
         } else {
             get_collators_result(
                 conn,

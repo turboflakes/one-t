@@ -53,9 +53,14 @@ pub struct Params {
     // parachain of the collators, `ah` (asset hub), `pp` (people) or `bu` (bulletin), default `ah`
     #[serde(default = "default_chain")]
     chain_key: ChainKey,
-    // parachain session, default current
+    // parachain session, default current. A relay chain session with `relay`
     #[serde(default = "default_index")]
     session: Index,
+    // relay indicates whether the collators should be retrieved by relay chain session, the one of the
+    // validators, instead of by parachain session, default false
+    // Note: `slot` is ignored
+    #[serde(default)]
+    relay: bool,
     // stats indicates whether the session stats should be retrieved or not, default false
     // Note: `show_stats` is deprecated, use `stats`
     #[serde(default, alias = "show_stats")]
@@ -134,16 +139,7 @@ pub async fn get_collators(
         }
         (None, None) => {}
     }
-    let mut result = get_collators_result(
-        &mut conn as &mut Connection,
-        &params.chain_key,
-        &params.session,
-        params.stats,
-        params.block_numbers,
-        params.missed_slots,
-        params.slot,
-    )
-    .await?;
+    let mut result = get_requested_result(&mut conn as &mut Connection, &params).await?;
 
     if params.kind_counter || params.kind_counter_only {
         result.set_kind_counter(params.kind_counter_only);
@@ -157,6 +153,43 @@ pub async fn get_collators(
     }
 
     respond_json(result)
+}
+
+/// Collators of the session requested, a parachain one unless `relay` is set
+async fn get_requested_result(
+    conn: &mut Connection,
+    params: &Params,
+) -> Result<CollatorsResult, ApiError> {
+    if params.relay {
+        return get_relay_session_collators_result(
+            conn,
+            &params.chain_key,
+            &params.session,
+            params.stats,
+            params.block_numbers,
+            params.missed_slots,
+        )
+        .await;
+    }
+    get_collators_result(
+        conn,
+        &params.chain_key,
+        &params.session,
+        params.stats,
+        params.block_numbers,
+        params.missed_slots,
+        params.slot,
+    )
+    .await
+}
+
+/// Current relay chain session, the one of the validators
+async fn get_current_relay_session(conn: &mut Connection) -> Result<Option<EpochIndex>, ApiError> {
+    Ok(redis::cmd("GET")
+        .arg(CacheKey::SessionByIndex(Index::Current))
+        .query_async(&mut *conn)
+        .await
+        .map_err(CacheError::RedisCMDError)?)
 }
 
 /// Session index from the parameter, the current one if it is not a number
@@ -197,11 +230,15 @@ async fn get_collator_history(
         return Err(ApiError::BadRequest(msg));
     }
 
-    let current: Option<EpochIndex> = redis::cmd("GET")
-        .arg(CacheKey::CollatorCurrentSession(params.chain_key.clone()))
-        .query_async(&mut *conn)
-        .await
-        .map_err(CacheError::RedisCMDError)?;
+    let current: Option<EpochIndex> = if params.relay {
+        get_current_relay_session(conn).await?
+    } else {
+        redis::cmd("GET")
+            .arg(CacheKey::CollatorCurrentSession(params.chain_key.clone()))
+            .query_async(&mut *conn)
+            .await
+            .map_err(CacheError::RedisCMDError)?
+    };
     let current = session_index(&params.session, current);
 
     // Note: the last block authored is not bound to the session
@@ -214,12 +251,13 @@ async fn get_collator_history(
 
     let mut data: Vec<CollatorResult> = Vec::new();
     for session in history_sessions(current, params.number_last_sessions) {
+        let key = if params.relay {
+            CacheKey::CollatorEpochRecord(params.chain_key.clone(), session, account)
+        } else {
+            CacheKey::CollatorRecord(params.chain_key.clone(), session, account)
+        };
         let serialized: Option<String> = redis::cmd("HGET")
-            .arg(CacheKey::CollatorRecord(
-                params.chain_key.clone(),
-                session,
-                account,
-            ))
+            .arg(key)
             .arg("record")
             .query_async(&mut *conn)
             .await
@@ -259,16 +297,7 @@ pub async fn get_collator_by_stash(
         .map_err(|e| ApiError::BadRequest(format!("Invalid account: {stash:?} error: {e:?}")))?;
 
     let mut conn = get_conn(&cache).await?;
-    let result = get_collators_result(
-        &mut conn as &mut Connection,
-        &params.chain_key,
-        &params.session,
-        params.stats,
-        params.block_numbers,
-        params.missed_slots,
-        params.slot,
-    )
-    .await?;
+    let result = get_requested_result(&mut conn as &mut Connection, &params).await?;
 
     let mut found = find_collator(result, &account, &stash)?;
     if params.profile {
@@ -573,19 +602,18 @@ async fn attach_last_produced(
     Ok(())
 }
 
-/// Get the collators of a parachain in the current relay chain session, the one of the validators.
+/// Get the collators of a parachain in a relay chain session, the one of the validators.
 /// Note: the slot is not set, and `session` is the relay chain one
 pub async fn get_relay_session_collators_result(
     conn: &mut Connection,
     chain_key: &ChainKey,
+    session: &Index,
     show_stats: bool,
+    show_block_numbers: bool,
+    show_missed_slots: bool,
 ) -> Result<CollatorsResult, ApiError> {
-    let session: EpochIndex = redis::cmd("GET")
-        .arg(CacheKey::SessionByIndex(Index::Current))
-        .query_async::<Option<EpochIndex>>(&mut *conn)
-        .await
-        .map_err(CacheError::RedisCMDError)?
-        .unwrap_or_default();
+    let current_session = get_current_relay_session(conn).await?;
+    let session = session_index(session, current_session);
 
     let data = read_collator_records(
         conn,
@@ -615,8 +643,8 @@ pub async fn get_relay_session_collators_result(
         session,
         stats,
         data,
-        false,
-        false,
+        show_block_numbers,
+        show_missed_slots,
     );
     attach_last_produced(conn, chain_key, &mut result).await?;
     Ok(result)
