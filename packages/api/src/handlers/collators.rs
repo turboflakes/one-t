@@ -53,9 +53,14 @@ pub struct Params {
     // parachain of the collators, `ah` (asset hub), `pp` (people) or `bu` (bulletin), default `ah`
     #[serde(default = "default_chain")]
     chain_key: ChainKey,
-    // parachain session, default current
+    // parachain session, default current. A relay chain session with `relay`
     #[serde(default = "default_index")]
     session: Index,
+    // relay indicates whether the collators should be retrieved by relay chain session, the one of the
+    // validators, instead of by parachain session, default false
+    // Note: `slot` is ignored
+    #[serde(default)]
+    relay: bool,
     // stats indicates whether the session stats should be retrieved or not, default false
     // Note: `show_stats` is deprecated, use `stats`
     #[serde(default, alias = "show_stats")]
@@ -86,12 +91,21 @@ pub struct Params {
     // Note: `stats`, `slot`, `kind` and `kind_counter` are ignored
     #[serde(default)]
     address: Option<String>,
-    // number of sessions of the collator to be retrieved before `session`, which is not included,
-    // as in `/sessions`. If not set, only `session` is retrieved
-    // Note: only with `address`, sessions where the collator was not found are not included.
-    // It can not be higher than `ONET_MAXIMUM_NUMBER_LAST_SESSIONS`
+    // number of sessions to be retrieved before `session`, which is not included, as in `/sessions`.
+    // If not set, only `session` is retrieved. Sessions where the collator was not found are not included.
+    // Note: with `address` it can not be higher than `ONET_MAXIMUM_NUMBER_LAST_SESSIONS`, without it
+    // the collators of all the sessions are retrieved, each entry with its own session, and it can not
+    // be higher than `ONET_MAXIMUM_NUMBER_RANGE_SESSIONS`. `stats`, `slot` and `kind_counter` are ignored
     #[serde(default)]
     number_last_sessions: Option<u32>,
+    // first session to be retrieved, included, as an alternative to `number_last_sessions`
+    // If not set, the sessions retrieved are the ones up to `to` that `ONET_MAXIMUM_NUMBER_RANGE_SESSIONS` allows
+    #[serde(default)]
+    from: Option<EpochIndex>,
+    // last session to be retrieved, included, default `session`, which is the current one if not set
+    // Note: it can not be used with `number_last_sessions`
+    #[serde(default)]
+    to: Option<EpochIndex>,
     // profile indicates whether the profile (identity and candidacy) of each collator should be retrieved or not, default false
     #[serde(default)]
     profile: bool,
@@ -118,38 +132,36 @@ pub async fn get_collators(
     }
 
     let mut conn = get_conn(&cache).await?;
-    match (&params.address, params.number_last_sessions) {
-        (Some(address), _) => {
-            let mut result =
-                get_collator_history(&mut conn as &mut Connection, &params, address).await?;
-            if params.profile {
-                attach_profiles(&mut conn as &mut Connection, &mut result).await?;
+    let by_range = params.from.is_some() || params.to.is_some();
+    if by_range && params.number_last_sessions.is_some() {
+        let msg = "Parameters from and to can not be used with number_last_sessions".to_string();
+        warn!("{}", msg);
+        return Err(ApiError::BadRequest(msg));
+    }
+    let ranged = by_range || params.number_last_sessions.is_some();
+    let mut result = if params.address.is_some() || ranged {
+        let sessions = requested_sessions(&mut conn as &mut Connection, &params).await?;
+        match &params.address {
+            Some(address) => {
+                get_collator_history(&mut conn as &mut Connection, &params, address, sessions)
+                    .await?
             }
-            return respond_json(result);
+            None => {
+                get_collators_of_sessions(&mut conn as &mut Connection, &params, sessions).await?
+            }
         }
-        (None, Some(_)) => {
-            let msg = "Parameter number_last_sessions requires the parameter address".to_string();
-            warn!("{}", msg);
-            return Err(ApiError::BadRequest(msg));
-        }
-        (None, None) => {}
-    }
-    let mut result = get_collators_result(
-        &mut conn as &mut Connection,
-        &params.chain_key,
-        &params.session,
-        params.stats,
-        params.block_numbers,
-        params.missed_slots,
-        params.slot,
-    )
-    .await?;
+    } else {
+        get_requested_result(&mut conn as &mut Connection, &params).await?
+    };
 
-    if params.kind_counter || params.kind_counter_only {
-        result.set_kind_counter(params.kind_counter_only);
-    }
-    if let Some(kind) = params.kind {
-        result.retain_kind(kind);
+    // Note: `kind` and `kind_counter` do not apply to the history of a collator
+    if params.address.is_none() {
+        if !ranged && (params.kind_counter || params.kind_counter_only) {
+            result.set_kind_counter(params.kind_counter_only);
+        }
+        if let Some(kind) = params.kind {
+            result.retain_kind(kind);
+        }
     }
     // Note: after the kind filter, so only the profiles being returned are read
     if params.profile {
@@ -157,6 +169,43 @@ pub async fn get_collators(
     }
 
     respond_json(result)
+}
+
+/// Collators of the session requested, a parachain one unless `relay` is set
+async fn get_requested_result(
+    conn: &mut Connection,
+    params: &Params,
+) -> Result<CollatorsResult, ApiError> {
+    if params.relay {
+        return get_relay_session_collators_result(
+            conn,
+            &params.chain_key,
+            &params.session,
+            params.stats,
+            params.block_numbers,
+            params.missed_slots,
+        )
+        .await;
+    }
+    get_collators_result(
+        conn,
+        &params.chain_key,
+        &params.session,
+        params.stats,
+        params.block_numbers,
+        params.missed_slots,
+        params.slot,
+    )
+    .await
+}
+
+/// Current relay chain session, the one of the validators
+async fn get_current_relay_session(conn: &mut Connection) -> Result<Option<EpochIndex>, ApiError> {
+    Ok(redis::cmd("GET")
+        .arg(CacheKey::SessionByIndex(Index::Current))
+        .query_async(&mut *conn)
+        .await
+        .map_err(CacheError::RedisCMDError)?)
 }
 
 /// Session index from the parameter, the current one if it is not a number
@@ -168,41 +217,130 @@ fn session_index(session: &Index, current: Option<EpochIndex>) -> EpochIndex {
     }
 }
 
-/// Sessions of the history of a collator, the ones before `current` if a number is set, only `current` if not
-fn history_sessions(current: EpochIndex, number: Option<u32>) -> Range<EpochIndex> {
+/// Sessions of the history of a collator: from `from` up to `to`, both included, if any is set, the
+/// ones before `current` if a number is set, only `current` if not
+fn history_sessions(
+    current: EpochIndex,
+    number: Option<u32>,
+    from: Option<EpochIndex>,
+    to: Option<EpochIndex>,
+    maximum: u32,
+) -> Range<EpochIndex> {
+    if from.is_some() || to.is_some() {
+        let to = to.unwrap_or(current);
+        let from = from.unwrap_or_else(|| to.saturating_sub(maximum.saturating_sub(1)));
+        return from..to.saturating_add(1).max(from);
+    }
     match number {
         Some(number) => current.saturating_sub(number)..current,
         None => current..current + 1,
     }
 }
 
-/// Entries of a collator over its last sessions, oldest first.
+/// Sessions requested: from `from` up to `to`, or the last ones before `session`, or only `session`.
+/// Note: relay chain sessions with `relay`. The number of sessions is capped, by
+/// `ONET_MAXIMUM_NUMBER_LAST_SESSIONS` in the history of a collator and by
+/// `ONET_MAXIMUM_NUMBER_RANGE_SESSIONS` otherwise.
+async fn requested_sessions(
+    conn: &mut Connection,
+    params: &Params,
+) -> Result<Range<EpochIndex>, ApiError> {
+    let by_range = params.from.is_some() || params.to.is_some();
+    let maximum = if params.address.is_some() && !by_range {
+        CONFIG.maximum_number_last_sessions
+    } else {
+        CONFIG.maximum_number_range_sessions
+    };
+    if params
+        .number_last_sessions
+        .is_some_and(|n| n == 0 || n > maximum)
+    {
+        let msg = format!(
+            "The value of parameter 'number_last_sessions' must be between 1 and {maximum}."
+        );
+        warn!("{}", msg);
+        return Err(ApiError::BadRequest(msg));
+    }
+    if params
+        .from
+        .zip(params.to)
+        .is_some_and(|(from, to)| from > to)
+    {
+        let msg = "The value of parameter 'from' can not be higher than 'to'.".to_string();
+        warn!("{}", msg);
+        return Err(ApiError::BadRequest(msg));
+    }
+
+    let current: Option<EpochIndex> = if params.relay {
+        get_current_relay_session(conn).await?
+    } else {
+        redis::cmd("GET")
+            .arg(CacheKey::CollatorCurrentSession(params.chain_key.clone()))
+            .query_async(&mut *conn)
+            .await
+            .map_err(CacheError::RedisCMDError)?
+    };
+    let current = session_index(&params.session, current);
+    let sessions = history_sessions(
+        current,
+        params.number_last_sessions,
+        params.from,
+        params.to,
+        maximum,
+    );
+    if sessions.len() as u32 > maximum {
+        let msg = format!("The sessions between 'from' and 'to' can not be more than {maximum}.");
+        warn!("{}", msg);
+        return Err(ApiError::BadRequest(msg));
+    }
+    Ok(sessions)
+}
+
+/// Collators of a parachain over sessions, oldest first and by address, each entry with its own session.
+/// Note: the sessions are relay chain ones with `relay`
+async fn get_collators_of_sessions(
+    conn: &mut Connection,
+    params: &Params,
+    sessions: Range<EpochIndex>,
+) -> Result<CollatorsResult, ApiError> {
+    let mut data: Vec<CollatorResult> = Vec::new();
+    for session in sessions {
+        let keys = if params.relay {
+            CacheKey::CollatorKeysByEpoch(params.chain_key.clone(), session)
+        } else {
+            CacheKey::CollatorKeysBySession(params.chain_key.clone(), session)
+        };
+        let mut collators: Vec<CollatorResult> = read_collator_records(conn, keys)
+            .await?
+            .iter()
+            .map(|r| CollatorResult::from_record(r, params.block_numbers, params.missed_slots))
+            .collect();
+        collators.sort_by(|a, b| a.address.cmp(&b.address));
+        for collator in collators.iter_mut() {
+            collator.session = Some(session);
+        }
+        data.append(&mut collators);
+    }
+    let mut result = CollatorsResult {
+        chain_key: params.chain_key.to_string(),
+        para_id: get_para_id(conn, &params.chain_key).await?,
+        data: Some(data),
+        ..Default::default()
+    };
+    attach_last_produced(conn, &params.chain_key, &mut result).await?;
+    Ok(result)
+}
+
+/// Entries of a collator over sessions, oldest first.
 /// Note: the sessions where the collator was not found are not included.
 async fn get_collator_history(
     conn: &mut Connection,
     params: &Params,
     address: &str,
+    sessions: Range<EpochIndex>,
 ) -> Result<CollatorsResult, ApiError> {
     let account = AccountId32::from_str(address)
         .map_err(|e| ApiError::BadRequest(format!("Invalid address: {address:?} error: {e:?}")))?;
-    if params
-        .number_last_sessions
-        .is_some_and(|n| n == 0 || n > CONFIG.maximum_number_last_sessions)
-    {
-        let msg = format!(
-            "The value of parameter 'number_last_sessions' must be between 1 and {}.",
-            CONFIG.maximum_number_last_sessions
-        );
-        warn!("{}", msg);
-        return Err(ApiError::BadRequest(msg));
-    }
-
-    let current: Option<EpochIndex> = redis::cmd("GET")
-        .arg(CacheKey::CollatorCurrentSession(params.chain_key.clone()))
-        .query_async(&mut *conn)
-        .await
-        .map_err(CacheError::RedisCMDError)?;
-    let current = session_index(&params.session, current);
 
     // Note: the last block authored is not bound to the session
     let lab: Option<BlockNumber> = redis::cmd("HGET")
@@ -213,13 +351,14 @@ async fn get_collator_history(
         .map_err(CacheError::RedisCMDError)?;
 
     let mut data: Vec<CollatorResult> = Vec::new();
-    for session in history_sessions(current, params.number_last_sessions) {
+    for session in sessions {
+        let key = if params.relay {
+            CacheKey::CollatorEpochRecord(params.chain_key.clone(), session, account)
+        } else {
+            CacheKey::CollatorRecord(params.chain_key.clone(), session, account)
+        };
         let serialized: Option<String> = redis::cmd("HGET")
-            .arg(CacheKey::CollatorRecord(
-                params.chain_key.clone(),
-                session,
-                account,
-            ))
+            .arg(key)
             .arg("record")
             .query_async(&mut *conn)
             .await
@@ -259,16 +398,7 @@ pub async fn get_collator_by_stash(
         .map_err(|e| ApiError::BadRequest(format!("Invalid account: {stash:?} error: {e:?}")))?;
 
     let mut conn = get_conn(&cache).await?;
-    let result = get_collators_result(
-        &mut conn as &mut Connection,
-        &params.chain_key,
-        &params.session,
-        params.stats,
-        params.block_numbers,
-        params.missed_slots,
-        params.slot,
-    )
-    .await?;
+    let result = get_requested_result(&mut conn as &mut Connection, &params).await?;
 
     let mut found = find_collator(result, &account, &stash)?;
     if params.profile {
@@ -573,19 +703,18 @@ async fn attach_last_produced(
     Ok(())
 }
 
-/// Get the collators of a parachain in the current relay chain session, the one of the validators.
+/// Get the collators of a parachain in a relay chain session, the one of the validators.
 /// Note: the slot is not set, and `session` is the relay chain one
 pub async fn get_relay_session_collators_result(
     conn: &mut Connection,
     chain_key: &ChainKey,
+    session: &Index,
     show_stats: bool,
+    show_block_numbers: bool,
+    show_missed_slots: bool,
 ) -> Result<CollatorsResult, ApiError> {
-    let session: EpochIndex = redis::cmd("GET")
-        .arg(CacheKey::SessionByIndex(Index::Current))
-        .query_async::<Option<EpochIndex>>(&mut *conn)
-        .await
-        .map_err(CacheError::RedisCMDError)?
-        .unwrap_or_default();
+    let current_session = get_current_relay_session(conn).await?;
+    let session = session_index(session, current_session);
 
     let data = read_collator_records(
         conn,
@@ -615,8 +744,8 @@ pub async fn get_relay_session_collators_result(
         session,
         stats,
         data,
-        false,
-        false,
+        show_block_numbers,
+        show_missed_slots,
     );
     attach_last_produced(conn, chain_key, &mut result).await?;
     Ok(result)
@@ -758,9 +887,21 @@ mod tests {
 
     #[test]
     fn history_sessions_do_not_include_the_current_one_when_a_number_is_set() {
-        assert_eq!(history_sessions(9, Some(6)), 3..9);
-        assert_eq!(history_sessions(2, Some(6)), 0..2);
-        assert_eq!(history_sessions(9, None), 9..10);
+        assert_eq!(history_sessions(9, Some(6), None, None, 12), 3..9);
+        assert_eq!(history_sessions(2, Some(6), None, None, 12), 0..2);
+        assert_eq!(history_sessions(9, None, None, None, 12), 9..10);
+    }
+
+    #[test]
+    fn history_sessions_between_from_and_to_include_both() {
+        assert_eq!(history_sessions(9, None, Some(3), Some(5), 12), 3..6);
+        assert_eq!(history_sessions(9, None, Some(4), Some(4), 12), 4..5);
+        // `to` is the current session if not set
+        assert_eq!(history_sessions(9, None, Some(7), None, 12), 7..10);
+        // `from` is the oldest session the maximum allows
+        assert_eq!(history_sessions(9, None, None, Some(20), 12), 9..21);
+        assert_eq!(history_sessions(9, None, None, None, 12), 9..10);
+        assert_eq!(history_sessions(9, None, None, Some(3), 12), 0..4);
     }
 
     #[test]
