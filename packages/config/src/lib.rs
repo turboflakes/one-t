@@ -101,6 +101,12 @@ fn default_maximum_number_last_sessions() -> u32 {
     192
 }
 
+/// provides default value for maximum_number_range_sessions if ONET_MAXIMUM_NUMBER_RANGE_SESSIONS env var is not set.
+/// It is the maximum number of sessions of a range, as in `from` and `to` of `/collators`
+fn default_maximum_number_range_sessions() -> u32 {
+    12
+}
+
 /// provides default value for maximum_number_last_slots if ONET_MAXIMUM_NUMBER_LAST_SLOTS env var is not set
 fn default_maximum_number_last_slots() -> u32 {
     192
@@ -381,6 +387,8 @@ pub struct Config {
     pub maximum_history_eras: u32,
     #[serde(default = "default_maximum_number_last_sessions")]
     pub maximum_number_last_sessions: u32,
+    #[serde(default = "default_maximum_number_range_sessions")]
+    pub maximum_number_range_sessions: u32,
     #[serde(default = "default_maximum_number_last_slots")]
     pub maximum_number_last_slots: u32,
     #[serde(default = "default_maximum_slots_lookback_sessions")]
