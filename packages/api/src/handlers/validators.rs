@@ -2456,4 +2456,46 @@ mod grade_tests {
         let g = calculate_collation(&data[2..], &by_para[2..], &shares, 1);
         assert_eq!(g.score, None);
     }
+
+    #[test]
+    fn grade_over_an_era_weighs_the_newest_sessions_more() {
+        // missed votes ratio of the six sessions of an era, oldest first, as a para validator
+        // with all bitfields available and without collation
+        let era_grade = |mvr: [f64; 6], weighted: bool| {
+            let mvr = weighted_average(
+                mvr.iter()
+                    .enumerate()
+                    .map(|(i, ratio)| (if weighted { weight_at(i, 6) } else { 1.0 }, *ratio)),
+            )
+            .unwrap();
+            (mvr, grade(mvr, 0.0, None).to_string())
+        };
+        let bad_late = [0.0, 0.0, 0.0, 0.4, 0.4, 0.4];
+        let bad_early = [0.4, 0.4, 0.4, 0.0, 0.0, 0.0];
+        let bad_last = [0.0, 0.0, 0.0, 0.0, 0.0, 0.4];
+
+        // the weights are 0.10, 0.16, 0.25, 0.40, 0.63 and 1, the newest is 39.5% of the total
+        let weights: Vec<f64> = (0..6).map(|i| weight_at(i, 6)).collect();
+        assert!((weights[5] / weights.iter().sum::<f64>() - 0.395).abs() < 1e-3);
+
+        // equally weighted, the same missed votes are graded the same wherever they were
+        for (mvr, expected) in [(&bad_late, "B"), (&bad_early, "B"), (&bad_last, "B+")] {
+            let (_, g) = era_grade(*mvr, false);
+            assert_eq!(g, expected);
+        }
+        let (mvr, g) = era_grade(bad_late, false);
+        assert!((mvr - 0.2).abs() < 1e-9);
+        assert_eq!(g, "B");
+
+        // weighted, misses of the newest sessions cost more than the ones of the oldest
+        let (mvr, g) = era_grade(bad_late, true);
+        assert!((mvr - 0.32).abs() < 1e-3);
+        assert_eq!(g, "C+");
+        let (mvr, g) = era_grade(bad_early, true);
+        assert!((mvr - 0.08).abs() < 1e-3);
+        assert_eq!(g, "B+");
+        let (mvr, g) = era_grade(bad_last, true);
+        assert!((mvr - 0.158).abs() < 1e-3);
+        assert_eq!(g, "B");
+    }
 }
