@@ -1256,6 +1256,8 @@ pub struct ValidatorGradeResult {
     pub to_session: Option<EpochIndex>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sessions_data: Vec<ValidatorResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avg: Option<String>,
 }
 
 pub type NetworkStatResult = NetworkSessionStats;
@@ -1325,6 +1327,7 @@ pub struct CohortsResult {
 #[derive(Debug, Serialize, Default)]
 pub struct CohortValidatorsGradesResult {
     pub cohort: String,
+    pub avg: String,
     pub data: Vec<ValidatorGradeResult>,
 }
 

@@ -1988,7 +1988,9 @@ pub async fn get_validator_grade_by_stash(
     params: Query<Params>,
     cache: Data<RedisPool>,
 ) -> Result<Json<ValidatorGradeResult>, ApiError> {
-    let data = calculate_validator_grade_by_stash(stash.to_string(), params, cache).await?;
+    let avg = params.avg;
+    let mut data = calculate_validator_grade_by_stash(stash.to_string(), params, cache).await?;
+    data.avg = Some(avg.to_string());
 
     respond_json(data)
 }
@@ -2027,7 +2029,11 @@ pub async fn get_cohort_validators_grades(
         data.push(tmp);
     }
 
-    respond_json(CohortValidatorsGradesResult { cohort, data })
+    respond_json(CohortValidatorsGradesResult {
+        cohort,
+        avg: params.avg.to_string(),
+        data,
+    })
 }
 
 /// Get list of available eras
