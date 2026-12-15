@@ -1002,7 +1002,31 @@ impl From<CacheMap> for ValidatorResult {
 pub struct ValidatorsResult {
     #[serde(skip_serializing_if = "EpochIndex::is_empty")]
     pub session: EpochIndex,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avg: Option<String>,
     pub data: Vec<ValidatorResult>,
+}
+
+impl ValidatorsResult {
+    pub fn with_data(data: Vec<ValidatorResult>) -> Self {
+        Self {
+            data,
+            ..Default::default()
+        }
+    }
+
+    pub fn with_session(session: EpochIndex, data: Vec<ValidatorResult>) -> Self {
+        Self {
+            session,
+            data,
+            ..Default::default()
+        }
+    }
+
+    pub fn with_avg(mut self, avg: impl ToString) -> Self {
+        self.avg = Some(avg.to_string());
+        self
+    }
 }
 
 #[derive(Debug, Serialize, Default)]

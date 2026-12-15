@@ -417,10 +417,7 @@ async fn get_session_authorities(
         data.push(auth.into());
     }
 
-    Ok(ValidatorsResult {
-        session: index,
-        data,
-    })
+    Ok(ValidatorsResult::with_session(index, data))
 }
 
 /// Recursively fetches discovery data from cache
@@ -866,10 +863,7 @@ async fn get_validators_by_params(
             }
         }
 
-        return respond_json(ValidatorsResult {
-            data,
-            ..Default::default()
-        });
+        return respond_json(ValidatorsResult::with_data(data));
     }
 
     // ******************
@@ -910,10 +904,7 @@ async fn get_validators_by_params(
             }
         }
 
-        return respond_json(ValidatorsResult {
-            data,
-            ..Default::default()
-        });
+        return respond_json(ValidatorsResult::with_data(data));
     }
 
     // ******************
@@ -930,10 +921,7 @@ async fn get_validators_by_params(
             .ok()
             .and_then(|serialized_data| parse_cached_validators(&serialized_data));
         if let Some(data) = cached {
-            return respond_json(ValidatorsResult {
-                data,
-                ..Default::default()
-            });
+            return respond_json(ValidatorsResult::with_data(data).with_avg(params.avg));
         } else {
             // sessions requested, oldest first
             let mut sessions: Vec<SessionValidators> = Vec::new();
@@ -977,6 +965,7 @@ async fn get_validators_by_params(
             let data = rank_by_performance(
                 sessions,
                 &points_shares(),
+                params.avg,
                 config.minimum_collation_expected_blocks,
                 &params.subset,
                 params.collators_only,
@@ -995,10 +984,7 @@ async fn get_validators_by_params(
                 .await
                 .map_err(CacheError::RedisCMDError)?;
 
-            return respond_json(ValidatorsResult {
-                data,
-                ..Default::default()
-            });
+            return respond_json(ValidatorsResult::with_data(data).with_avg(params.avg));
         }
     }
 
@@ -1096,10 +1082,7 @@ async fn get_validators_by_params(
             }
         }
 
-        return respond_json(ValidatorsResult {
-            data,
-            ..Default::default()
-        });
+        return respond_json(ValidatorsResult::with_data(data));
     }
 
     // ******************
@@ -1157,6 +1140,7 @@ type SessionValidators = Vec<(ValidatorResult, SessionCollation)>;
 fn rank_by_performance(
     sessions: Vec<SessionValidators>,
     shares: &PointsShares,
+    avg: Avg,
     minimum_collation_blocks: u32,
     subset: &Subset,
     collators_only: bool,
@@ -1173,7 +1157,7 @@ fn rank_by_performance(
     let mut total_weights = 0.0_f64;
 
     for (i, session) in sessions.into_iter().enumerate() {
-        let weight = weight_at(i, number_sessions);
+        let weight = avg.weight_at(i, number_sessions);
         total_weights += weight;
         for (val, session_collation) in session {
             add_session_to_score(&mut aggregator, weight, &val);
@@ -1605,11 +1589,6 @@ struct CollationGrade {
     produced_blocks: u32,
     missed_blocks: u32,
     score: Option<CollationScore>,
-}
-
-/// Weight of the session at the position `index` of `len` sessions, oldest first
-fn weight_at(index: usize, len: usize) -> f64 {
-    Avg::Weighted.weight_at(index, len)
 }
 
 /// Shares of the points by chain, as configured
@@ -2183,10 +2162,7 @@ async fn get_waiting_validators_by_session(
         data.push(val);
     }
 
-    Ok(ValidatorsResult {
-        session: index,
-        data,
-    })
+    Ok(ValidatorsResult::with_session(index, data))
 }
 
 pub async fn get_validator_stashes_by_session(
@@ -2300,8 +2276,15 @@ mod grade_tests {
             vec![validator("early", 0), validator("late", 20), other()],
         ];
 
-        let ranked =
-            rank_by_performance(sessions.clone(), &shares, 24, &Subset::NotDefined, false, 0);
+        let ranked = rank_by_performance(
+            sessions.clone(),
+            &shares,
+            Avg::Weighted,
+            24,
+            &Subset::NotDefined,
+            false,
+            0,
+        );
         let order: Vec<&str> = ranked.iter().map(|v| v.address.as_str()).collect();
         let position = |address| order.iter().position(|a| *a == address).unwrap();
         assert!(position("early") < position("late"));
@@ -2319,8 +2302,37 @@ mod grade_tests {
         assert_eq!(ranking("early").para_epochs, 3);
 
         // only the best one
-        let ranked = rank_by_performance(sessions, &shares, 24, &Subset::NotDefined, false, 1);
+        let ranked = rank_by_performance(
+            sessions.clone(),
+            &shares,
+            Avg::Weighted,
+            24,
+            &Subset::NotDefined,
+            false,
+            1,
+        );
         assert_eq!(ranked.len(), 1);
+
+        // plain, the same missed votes score the same wherever they were
+        let ranked = rank_by_performance(
+            sessions,
+            &shares,
+            Avg::Plain,
+            24,
+            &Subset::NotDefined,
+            false,
+            0,
+        );
+        let ranking = |address: &str| {
+            &ranked
+                .iter()
+                .find(|v| v.address == address)
+                .unwrap()
+                .ranking
+        };
+        assert!((ranking("early").mvr - 0.2 / 3.0).abs() < 1e-9);
+        assert!((ranking("late").mvr - 0.2 / 3.0).abs() < 1e-9);
+        assert_eq!(ranking("early").score, ranking("late").score);
     }
 
     #[test]
@@ -2344,7 +2356,15 @@ mod grade_tests {
             vec![validator("new", 100), validator("other", 200)],
         ];
 
-        let ranked = rank_by_performance(sessions, &shares, 24, &Subset::NotDefined, false, 0);
+        let ranked = rank_by_performance(
+            sessions,
+            &shares,
+            Avg::Weighted,
+            24,
+            &Subset::NotDefined,
+            false,
+            0,
+        );
         let order: Vec<&str> = ranked.iter().map(|v| v.address.as_str()).collect();
         assert_eq!(order, ["other", "new", "gone"]);
     }
@@ -2474,15 +2494,33 @@ mod grade_tests {
     }
 
     #[test]
+    fn avg_is_a_param_of_the_validators_endpoints() {
+        use actix_web::web::Query;
+        let avg = |query| Query::<Params>::from_query(query).unwrap().avg;
+        assert_eq!(avg("from=1&to=9&ranking=performance"), Avg::Plain);
+        assert_eq!(avg("from=1&to=9&ranking=performance&avg=plain"), Avg::Plain);
+        assert_eq!(
+            avg("from=1&to=9&ranking=performance&avg=weighted"),
+            Avg::Weighted
+        );
+        assert!(Query::<Params>::from_query("avg=other").is_err());
+    }
+
+    #[test]
     fn grade_over_an_era_weighs_the_newest_sessions_more() {
         // missed votes ratio of the six sessions of an era, oldest first, as a para validator
         // with all bitfields available and without collation
         let era_grade = |mvr: [f64; 6], weighted: bool| {
-            let mvr = weighted_average(
-                mvr.iter()
-                    .enumerate()
-                    .map(|(i, ratio)| (if weighted { weight_at(i, 6) } else { 1.0 }, *ratio)),
-            )
+            let mvr = weighted_average(mvr.iter().enumerate().map(|(i, ratio)| {
+                (
+                    if weighted {
+                        Avg::Weighted.weight_at(i, 6)
+                    } else {
+                        1.0
+                    },
+                    *ratio,
+                )
+            }))
             .unwrap();
             (mvr, grade(mvr, 0.0, None).to_string())
         };
@@ -2491,7 +2529,7 @@ mod grade_tests {
         let bad_last = [0.0, 0.0, 0.0, 0.0, 0.0, 0.4];
 
         // the weights are 0.10, 0.16, 0.25, 0.40, 0.63 and 1, the newest is 39.5% of the total
-        let weights: Vec<f64> = (0..6).map(|i| weight_at(i, 6)).collect();
+        let weights: Vec<f64> = (0..6).map(|i| Avg::Weighted.weight_at(i, 6)).collect();
         assert!((weights[5] / weights.iter().sum::<f64>() - 0.395).abs() < 1e-3);
 
         // equally weighted, the same missed votes are graded the same wherever they were
