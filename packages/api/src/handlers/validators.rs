@@ -21,6 +21,7 @@
 
 use crate::error::ApiError;
 use crate::handlers::collators::attach_collation_live;
+use crate::handlers::params::Avg;
 use crate::handlers::predictions::{attach_validators_predictions, get_validator_predictions};
 use crate::{
     helpers::respond_json,
@@ -47,9 +48,8 @@ use onet_pools::{PoolId, PoolNominees};
 use onet_records::{
     collation_grade,
     collators::{CollationIndex, CollatorSummary},
-    grade, session_weight, weighted_average, weighted_mcr, BitfieldsRecord, BlockNumber,
-    CollationScore, DiscoveryRecord, EpochIndex, Grade, ParaId, PointsShares, Subset,
-    ValidatorProfileRecord,
+    grade, weighted_average, weighted_mcr, BitfieldsRecord, BlockNumber, CollationScore,
+    DiscoveryRecord, EpochIndex, Grade, ParaId, PointsShares, Subset, ValidatorProfileRecord,
 };
 use redis::aio::MultiplexedConnection as Connection;
 use serde::{de::Deserializer, Deserialize};
@@ -98,35 +98,6 @@ impl std::fmt::Display for Ranking {
             Self::Performance => write!(f, "performance"),
             Self::Pools => write!(f, "pools"),
             Self::NotDefined => write!(f, "not_defined"),
-        }
-    }
-}
-
-/// How the sessions are averaged in the grades
-#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Default)]
-#[serde(rename_all = "snake_case")]
-enum Avg {
-    /// the newest sessions weight more, see `session_weight`
-    Weighted,
-    /// all the sessions weight the same
-    #[default]
-    Plain,
-}
-
-impl Avg {
-    fn weight_at(self, index: usize, len: usize) -> f64 {
-        match self {
-            Self::Weighted => weight_at(index, len),
-            Self::Plain => 1.0,
-        }
-    }
-}
-
-impl std::fmt::Display for Avg {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Weighted => write!(f, "weighted"),
-            Self::Plain => write!(f, "plain"),
         }
     }
 }
@@ -1638,7 +1609,7 @@ struct CollationGrade {
 
 /// Weight of the session at the position `index` of `len` sessions, oldest first
 fn weight_at(index: usize, len: usize) -> f64 {
-    session_weight((len - 1 - index) as u32, len as u32)
+    Avg::Weighted.weight_at(index, len)
 }
 
 /// Shares of the points by chain, as configured
@@ -2251,6 +2222,7 @@ async fn get_waiting_validator_stashes_by_session(
 #[cfg(test)]
 mod grade_tests {
     use super::*;
+    use onet_records::session_weight;
 
     #[test]
     fn cached_validators_that_can_not_be_read_are_ignored() {
