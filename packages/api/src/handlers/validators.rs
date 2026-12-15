@@ -102,6 +102,35 @@ impl std::fmt::Display for Ranking {
     }
 }
 
+/// How the sessions are averaged in the grades
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Default)]
+#[serde(rename_all = "snake_case")]
+enum Avg {
+    /// the newest sessions weight more, see `session_weight`
+    Weighted,
+    /// all the sessions weight the same
+    #[default]
+    Plain,
+}
+
+impl Avg {
+    fn weight_at(self, index: usize, len: usize) -> f64 {
+        match self {
+            Self::Weighted => weight_at(index, len),
+            Self::Plain => 1.0,
+        }
+    }
+}
+
+impl std::fmt::Display for Avg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Weighted => write!(f, "weighted"),
+            Self::Plain => write!(f, "plain"),
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, Clone, PartialEq)]
 #[serde(rename_all = "snake_case")]
 enum Report {
@@ -195,6 +224,11 @@ pub struct Params {
     // fetch_peers indicates whether peers should be also retrieved and included in the response, default false
     #[serde(default)]
     fetch_peers: bool,
+    // avg is how the sessions are averaged in the grades: `plain` (default), all the sessions weight the same,
+    // or `weighted`, the newest sessions weight more
+    // Note: available in /validators/{stash}/grades, /eras/{era}/grades and /cohorts/{cohort}/grades
+    #[serde(default)]
+    avg: Avg,
     // address must be in combination with number_last_sessions
     #[serde(default)]
     address: String,
@@ -1631,6 +1665,7 @@ fn calculate_collation(
     validator_data: &[ValidatorResult],
     collation_data: &[SessionCollation],
     shares: &PointsShares,
+    avg: Avg,
     number_last_sessions: u32,
 ) -> CollationGrade {
     let mut total = CollatorSummary::default();
@@ -1652,7 +1687,7 @@ fn calculate_collation(
         para_ids.into_iter().filter_map(|para_id| {
             weighted_mcr(collation_data.iter().enumerate().filter_map(|(i, s)| {
                 s.get(&para_id)
-                    .map(|c| (weight_at(i, collation_data.len()), c.eb, c.pb))
+                    .map(|c| (avg.weight_at(i, collation_data.len()), c.eb, c.pb))
             }))
             .map(|mcr| (para_id, mcr))
         }),
@@ -1669,7 +1704,7 @@ fn calculate_collation(
             .map(|(i, (_, s))| {
                 let collated = s.iter().filter(|(_, c)| c.eb > 0).map(|(id, _)| *id);
                 (
-                    weight_at(i, validator_data.len()),
+                    avg.weight_at(i, validator_data.len()),
                     shares.collation_weight(collated),
                 )
             }),
@@ -1780,6 +1815,7 @@ async fn calculate_validator_grade_by_stash(
         &validator_data,
         &collation_data,
         &points_shares(),
+        params.avg,
         params.number_last_sessions,
     );
 
@@ -1824,7 +1860,7 @@ async fn calculate_validator_grade_by_stash(
             .iter()
             .enumerate()
             .filter(|(_, v)| v.is_para)
-            .map(|(i, v)| (weight_at(i, validator_data.len()), v))
+            .map(|(i, v)| (params.avg.weight_at(i, validator_data.len()), v))
     };
 
     let mvr = weighted_average(para_sessions().map(|(weight, v)| {
@@ -2071,6 +2107,7 @@ pub async fn get_era_validators_grades(
 
     respond_json(EraValidatorsGradesResult {
         era: era_index,
+        avg: params.avg.to_string(),
         sessions,
         data,
     })
@@ -2427,7 +2464,7 @@ mod grade_tests {
             SessionCollation::default(),
         ];
 
-        let g = calculate_collation(&data, &by_para, &shares, 4);
+        let g = calculate_collation(&data, &by_para, &shares, Avg::Weighted, 4);
         assert!((g.slots_inclusion - 0.5).abs() < 1e-9);
         assert_eq!((g.produced_blocks, g.missed_blocks), (30, 6));
         let score = g.score.unwrap();
@@ -2443,17 +2480,18 @@ mod grade_tests {
             &[data[0].clone(), ValidatorResult::default()],
             &[by_para[0].clone(), SessionCollation::default()],
             &shares,
+            Avg::Weighted,
             2,
         );
         assert!((g.score.unwrap().weight - 1.0 / 3.0).abs() < 1e-9);
 
         // any number of expected blocks is graded
-        let g = calculate_collation(&data[1..2], &by_para[1..2], &shares, 1);
+        let g = calculate_collation(&data[1..2], &by_para[1..2], &shares, Avg::Weighted, 1);
         assert!((g.score.unwrap().mcr - 0.5).abs() < 1e-9);
         assert_eq!((g.produced_blocks, g.missed_blocks), (6, 6));
 
         // did not collate
-        let g = calculate_collation(&data[2..], &by_para[2..], &shares, 1);
+        let g = calculate_collation(&data[2..], &by_para[2..], &shares, Avg::Weighted, 1);
         assert_eq!(g.score, None);
     }
 
@@ -2486,6 +2524,15 @@ mod grade_tests {
         let (mvr, g) = era_grade(bad_late, false);
         assert!((mvr - 0.2).abs() < 1e-9);
         assert_eq!(g, "B");
+
+        // the same with the sessions averaged plainly
+        assert!((0..6).all(|i| Avg::Plain.weight_at(i, 6) == 1.0));
+        assert_eq!(Avg::Plain.to_string(), "plain");
+        assert_eq!(
+            serde_json::from_str::<Avg>(r#""plain""#).unwrap(),
+            Avg::Plain
+        );
+        assert_eq!(Avg::default(), Avg::Plain);
 
         // weighted, misses of the newest sessions cost more than the ones of the oldest
         let (mvr, g) = era_grade(bad_late, true);

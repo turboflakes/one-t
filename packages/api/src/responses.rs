@@ -1337,6 +1337,7 @@ pub struct ErasResult {
 #[derive(Debug, Serialize, Default)]
 pub struct EraValidatorsGradesResult {
     pub era: u32,
+    pub avg: String,
     pub sessions: Vec<u32>,
     pub data: Vec<ValidatorGradeResult>,
 }
