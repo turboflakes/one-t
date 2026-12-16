@@ -1264,6 +1264,8 @@ pub struct ValidatorProfilePredsResult {
 pub struct ValidatorGradeResult {
     pub address: String,
     pub grade: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avg: Option<String>,
     pub authority_inclusion: f64,
     pub para_authority_inclusion: f64,
     pub explicit_votes_total: u32,
@@ -1274,8 +1276,6 @@ pub struct ValidatorGradeResult {
     pub collation_slots_inclusion: f64,
     pub collation_produced_blocks_total: u32,
     pub collation_missed_blocks_total: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub avg: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub from_session: Option<EpochIndex>,
     #[serde(skip_serializing_if = "Option::is_none")]
