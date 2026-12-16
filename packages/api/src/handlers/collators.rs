@@ -21,6 +21,7 @@
 
 use crate::error::ApiError;
 use crate::{
+    handlers::params::Avg,
     helpers::respond_json,
     responses::{
         CollatorByStashResult, CollatorGradeResult, CollatorResult, CollatorsResult,
@@ -41,7 +42,7 @@ use onet_records::{
         CollatorKind, CollatorProfileRecord, CollatorRecord, CollatorSessionStats, CollatorSummary,
         LiveSlot,
     },
-    session_weight, weighted_mcr, BlockNumber, EpochIndex, Grade, ParaId,
+    weighted_mcr, BlockNumber, EpochIndex, Grade, ParaId,
 };
 use redis::aio::MultiplexedConnection as Connection;
 use serde::Deserialize;
@@ -451,6 +452,8 @@ pub struct GradeParams {
     // number of sessions graded, default 6
     #[serde(default = "default_number_last_sessions")]
     number_last_sessions: u32,
+    #[serde(default)]
+    avg: Avg,
 }
 
 fn default_number_last_sessions() -> u32 {
@@ -522,21 +525,22 @@ pub async fn get_collator_grade_by_stash(
         address: stash,
         chain_key: params.chain_key.to_string(),
         para_id,
+        avg: params.avg.to_string(),
         from_session: sessions.first().copied(),
         to_session: sessions.last().copied(),
-        ..grade_collator(&summaries)
+        ..grade_collator(&summaries, params.avg)
     })
 }
 
 /// Grade of the collation of the sessions, one summary by session, oldest first.
 /// Note: only the fields calculated from the summaries are set.
-fn grade_collator(summaries: &[CollatorSummary]) -> CollatorGradeResult {
+fn grade_collator(summaries: &[CollatorSummary], avg: Avg) -> CollatorGradeResult {
     let len = summaries.len() as u32;
     let mcr = weighted_mcr(
         summaries
             .iter()
             .enumerate()
-            .map(|(i, s)| (session_weight(len - 1 - i as u32, len), s.eb, s.pb)),
+            .map(|(i, s)| (avg.weight_at(i, summaries.len()), s.eb, s.pb)),
     );
     let mut total = CollatorSummary::default();
     let mut collated = 0_u32;
@@ -863,15 +867,32 @@ mod tests {
             pb,
             ..Default::default()
         };
-        let missed_long_ago = grade_collator(&[session(12, 6), session(12, 12)]);
-        let missed_now = grade_collator(&[session(12, 12), session(12, 6)]);
+        let weighted = |summaries: &[CollatorSummary]| grade_collator(summaries, Avg::Weighted);
+        let missed_long_ago = weighted(&[session(12, 6), session(12, 12)]);
+        let missed_now = weighted(&[session(12, 12), session(12, 6)]);
         // H = 2/4, the oldest of two sessions weights 0.25: mcr 0.1 and 0.4
         assert_eq!(missed_long_ago.grade, "B");
         assert_eq!(missed_now.grade, "D+");
         assert_eq!(missed_now.missed_blocks_total, 6);
         assert_eq!(missed_now.slots_inclusion, 1.0);
         // no slots owned
-        assert_eq!(grade_collator(&[CollatorSummary::default()]).grade, "-");
+        assert_eq!(weighted(&[CollatorSummary::default()]).grade, "-");
+    }
+
+    #[test]
+    fn collator_grade_does_not_favour_any_session_if_the_average_is_plain() {
+        let session = |eb, pb| CollatorSummary {
+            os: 1,
+            eb,
+            pb,
+            ..Default::default()
+        };
+        let missed_long_ago = grade_collator(&[session(12, 6), session(12, 12)], Avg::Plain);
+        let missed_now = grade_collator(&[session(12, 12), session(12, 6)], Avg::Plain);
+        // mcr 0.25 whichever the session where the blocks were missed
+        assert_eq!(missed_long_ago.grade, "C+");
+        assert_eq!(missed_now.grade, "C+");
+        assert_eq!(missed_now.missed_blocks_total, 6);
     }
 
     use super::*;

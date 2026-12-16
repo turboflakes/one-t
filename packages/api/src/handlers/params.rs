@@ -21,7 +21,7 @@
 
 use onet_cache::types::{ChainKey, Index};
 use onet_pools::PoolId;
-use onet_records::EpochIndex;
+use onet_records::{session_weight, EpochIndex};
 use serde::{de::Deserializer, Deserialize};
 
 #[derive(Debug, Deserialize, Clone, PartialEq)]
@@ -68,6 +68,35 @@ pub struct Params {
     // collation_stats indicates whether session collation stats by parachain should be retrieved or not, default false
     #[serde(default)]
     pub collation_stats: bool,
+}
+
+/// How the sessions are averaged in the grades
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Avg {
+    /// the newest sessions weight more, see `session_weight`
+    Weighted,
+    /// all the sessions weight the same
+    #[default]
+    Plain,
+}
+
+impl Avg {
+    pub fn weight_at(self, index: usize, len: usize) -> f64 {
+        match self {
+            Self::Weighted => session_weight((len - 1 - index) as u32, len as u32),
+            Self::Plain => 1.0,
+        }
+    }
+}
+
+impl std::fmt::Display for Avg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Weighted => write!(f, "weighted"),
+            Self::Plain => write!(f, "plain"),
+        }
+    }
 }
 
 fn default_chain_key() -> ChainKey {

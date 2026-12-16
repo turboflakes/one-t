@@ -21,6 +21,7 @@
 
 use crate::error::ApiError;
 use crate::handlers::collators::attach_collation_live;
+use crate::handlers::params::Avg;
 use crate::handlers::predictions::{attach_validators_predictions, get_validator_predictions};
 use crate::{
     helpers::respond_json,
@@ -47,9 +48,8 @@ use onet_pools::{PoolId, PoolNominees};
 use onet_records::{
     collation_grade,
     collators::{CollationIndex, CollatorSummary},
-    grade, session_weight, weighted_average, weighted_mcr, BitfieldsRecord, BlockNumber,
-    CollationScore, DiscoveryRecord, EpochIndex, Grade, ParaId, PointsShares, Subset,
-    ValidatorProfileRecord,
+    grade, weighted_average, weighted_mcr, BitfieldsRecord, BlockNumber, CollationScore,
+    DiscoveryRecord, EpochIndex, Grade, ParaId, PointsShares, Subset, ValidatorProfileRecord,
 };
 use redis::aio::MultiplexedConnection as Connection;
 use serde::{de::Deserializer, Deserialize};
@@ -195,6 +195,11 @@ pub struct Params {
     // fetch_peers indicates whether peers should be also retrieved and included in the response, default false
     #[serde(default)]
     fetch_peers: bool,
+    // avg is how the sessions are averaged in the grades: `plain` (default), all the sessions weight the same,
+    // or `weighted`, the newest sessions weight more
+    // Note: available in /validators/{stash}/grades, /eras/{era}/grades and /cohorts/{cohort}/grades
+    #[serde(default)]
+    avg: Avg,
     // address must be in combination with number_last_sessions
     #[serde(default)]
     address: String,
@@ -412,10 +417,7 @@ async fn get_session_authorities(
         data.push(auth.into());
     }
 
-    Ok(ValidatorsResult {
-        session: index,
-        data,
-    })
+    Ok(ValidatorsResult::with_session(index, data))
 }
 
 /// Recursively fetches discovery data from cache
@@ -861,10 +863,7 @@ async fn get_validators_by_params(
             }
         }
 
-        return respond_json(ValidatorsResult {
-            data,
-            ..Default::default()
-        });
+        return respond_json(ValidatorsResult::with_data(data));
     }
 
     // ******************
@@ -905,10 +904,7 @@ async fn get_validators_by_params(
             }
         }
 
-        return respond_json(ValidatorsResult {
-            data,
-            ..Default::default()
-        });
+        return respond_json(ValidatorsResult::with_data(data));
     }
 
     // ******************
@@ -925,10 +921,7 @@ async fn get_validators_by_params(
             .ok()
             .and_then(|serialized_data| parse_cached_validators(&serialized_data));
         if let Some(data) = cached {
-            return respond_json(ValidatorsResult {
-                data,
-                ..Default::default()
-            });
+            return respond_json(ValidatorsResult::with_data(data).with_avg(params.avg));
         } else {
             // sessions requested, oldest first
             let mut sessions: Vec<SessionValidators> = Vec::new();
@@ -972,6 +965,7 @@ async fn get_validators_by_params(
             let data = rank_by_performance(
                 sessions,
                 &points_shares(),
+                params.avg,
                 config.minimum_collation_expected_blocks,
                 &params.subset,
                 params.collators_only,
@@ -990,10 +984,7 @@ async fn get_validators_by_params(
                 .await
                 .map_err(CacheError::RedisCMDError)?;
 
-            return respond_json(ValidatorsResult {
-                data,
-                ..Default::default()
-            });
+            return respond_json(ValidatorsResult::with_data(data).with_avg(params.avg));
         }
     }
 
@@ -1091,10 +1082,7 @@ async fn get_validators_by_params(
             }
         }
 
-        return respond_json(ValidatorsResult {
-            data,
-            ..Default::default()
-        });
+        return respond_json(ValidatorsResult::with_data(data));
     }
 
     // ******************
@@ -1152,6 +1140,7 @@ type SessionValidators = Vec<(ValidatorResult, SessionCollation)>;
 fn rank_by_performance(
     sessions: Vec<SessionValidators>,
     shares: &PointsShares,
+    avg: Avg,
     minimum_collation_blocks: u32,
     subset: &Subset,
     collators_only: bool,
@@ -1168,7 +1157,7 @@ fn rank_by_performance(
     let mut total_weights = 0.0_f64;
 
     for (i, session) in sessions.into_iter().enumerate() {
-        let weight = weight_at(i, number_sessions);
+        let weight = avg.weight_at(i, number_sessions);
         total_weights += weight;
         for (val, session_collation) in session {
             add_session_to_score(&mut aggregator, weight, &val);
@@ -1602,11 +1591,6 @@ struct CollationGrade {
     score: Option<CollationScore>,
 }
 
-/// Weight of the session at the position `index` of `len` sessions, oldest first
-fn weight_at(index: usize, len: usize) -> f64 {
-    session_weight((len - 1 - index) as u32, len as u32)
-}
-
 /// Shares of the points by chain, as configured
 pub(crate) fn points_shares() -> PointsShares {
     PointsShares {
@@ -1631,6 +1615,7 @@ fn calculate_collation(
     validator_data: &[ValidatorResult],
     collation_data: &[SessionCollation],
     shares: &PointsShares,
+    avg: Avg,
     number_last_sessions: u32,
 ) -> CollationGrade {
     let mut total = CollatorSummary::default();
@@ -1652,7 +1637,7 @@ fn calculate_collation(
         para_ids.into_iter().filter_map(|para_id| {
             weighted_mcr(collation_data.iter().enumerate().filter_map(|(i, s)| {
                 s.get(&para_id)
-                    .map(|c| (weight_at(i, collation_data.len()), c.eb, c.pb))
+                    .map(|c| (avg.weight_at(i, collation_data.len()), c.eb, c.pb))
             }))
             .map(|mcr| (para_id, mcr))
         }),
@@ -1669,7 +1654,7 @@ fn calculate_collation(
             .map(|(i, (_, s))| {
                 let collated = s.iter().filter(|(_, c)| c.eb > 0).map(|(id, _)| *id);
                 (
-                    weight_at(i, validator_data.len()),
+                    avg.weight_at(i, validator_data.len()),
                     shares.collation_weight(collated),
                 )
             }),
@@ -1780,6 +1765,7 @@ async fn calculate_validator_grade_by_stash(
         &validator_data,
         &collation_data,
         &points_shares(),
+        params.avg,
         params.number_last_sessions,
     );
 
@@ -1824,7 +1810,7 @@ async fn calculate_validator_grade_by_stash(
             .iter()
             .enumerate()
             .filter(|(_, v)| v.is_para)
-            .map(|(i, v)| (weight_at(i, validator_data.len()), v))
+            .map(|(i, v)| (params.avg.weight_at(i, validator_data.len()), v))
     };
 
     let mvr = weighted_average(para_sessions().map(|(weight, v)| {
@@ -1952,7 +1938,9 @@ pub async fn get_validator_grade_by_stash(
     params: Query<Params>,
     cache: Data<RedisPool>,
 ) -> Result<Json<ValidatorGradeResult>, ApiError> {
-    let data = calculate_validator_grade_by_stash(stash.to_string(), params, cache).await?;
+    let avg = params.avg;
+    let mut data = calculate_validator_grade_by_stash(stash.to_string(), params, cache).await?;
+    data.avg = Some(avg.to_string());
 
     respond_json(data)
 }
@@ -1991,7 +1979,11 @@ pub async fn get_cohort_validators_grades(
         data.push(tmp);
     }
 
-    respond_json(CohortValidatorsGradesResult { cohort, data })
+    respond_json(CohortValidatorsGradesResult {
+        cohort,
+        avg: params.avg.to_string(),
+        data,
+    })
 }
 
 /// Get list of available eras
@@ -2071,6 +2063,7 @@ pub async fn get_era_validators_grades(
 
     respond_json(EraValidatorsGradesResult {
         era: era_index,
+        avg: params.avg.to_string(),
         sessions,
         data,
     })
@@ -2169,10 +2162,7 @@ async fn get_waiting_validators_by_session(
         data.push(val);
     }
 
-    Ok(ValidatorsResult {
-        session: index,
-        data,
-    })
+    Ok(ValidatorsResult::with_session(index, data))
 }
 
 pub async fn get_validator_stashes_by_session(
@@ -2208,6 +2198,7 @@ async fn get_waiting_validator_stashes_by_session(
 #[cfg(test)]
 mod grade_tests {
     use super::*;
+    use onet_records::session_weight;
 
     #[test]
     fn cached_validators_that_can_not_be_read_are_ignored() {
@@ -2285,8 +2276,15 @@ mod grade_tests {
             vec![validator("early", 0), validator("late", 20), other()],
         ];
 
-        let ranked =
-            rank_by_performance(sessions.clone(), &shares, 24, &Subset::NotDefined, false, 0);
+        let ranked = rank_by_performance(
+            sessions.clone(),
+            &shares,
+            Avg::Weighted,
+            24,
+            &Subset::NotDefined,
+            false,
+            0,
+        );
         let order: Vec<&str> = ranked.iter().map(|v| v.address.as_str()).collect();
         let position = |address| order.iter().position(|a| *a == address).unwrap();
         assert!(position("early") < position("late"));
@@ -2304,8 +2302,37 @@ mod grade_tests {
         assert_eq!(ranking("early").para_epochs, 3);
 
         // only the best one
-        let ranked = rank_by_performance(sessions, &shares, 24, &Subset::NotDefined, false, 1);
+        let ranked = rank_by_performance(
+            sessions.clone(),
+            &shares,
+            Avg::Weighted,
+            24,
+            &Subset::NotDefined,
+            false,
+            1,
+        );
         assert_eq!(ranked.len(), 1);
+
+        // plain, the same missed votes score the same wherever they were
+        let ranked = rank_by_performance(
+            sessions,
+            &shares,
+            Avg::Plain,
+            24,
+            &Subset::NotDefined,
+            false,
+            0,
+        );
+        let ranking = |address: &str| {
+            &ranked
+                .iter()
+                .find(|v| v.address == address)
+                .unwrap()
+                .ranking
+        };
+        assert!((ranking("early").mvr - 0.2 / 3.0).abs() < 1e-9);
+        assert!((ranking("late").mvr - 0.2 / 3.0).abs() < 1e-9);
+        assert_eq!(ranking("early").score, ranking("late").score);
     }
 
     #[test]
@@ -2329,7 +2356,15 @@ mod grade_tests {
             vec![validator("new", 100), validator("other", 200)],
         ];
 
-        let ranked = rank_by_performance(sessions, &shares, 24, &Subset::NotDefined, false, 0);
+        let ranked = rank_by_performance(
+            sessions,
+            &shares,
+            Avg::Weighted,
+            24,
+            &Subset::NotDefined,
+            false,
+            0,
+        );
         let order: Vec<&str> = ranked.iter().map(|v| v.address.as_str()).collect();
         assert_eq!(order, ["other", "new", "gone"]);
     }
@@ -2427,7 +2462,7 @@ mod grade_tests {
             SessionCollation::default(),
         ];
 
-        let g = calculate_collation(&data, &by_para, &shares, 4);
+        let g = calculate_collation(&data, &by_para, &shares, Avg::Weighted, 4);
         assert!((g.slots_inclusion - 0.5).abs() < 1e-9);
         assert_eq!((g.produced_blocks, g.missed_blocks), (30, 6));
         let score = g.score.unwrap();
@@ -2443,17 +2478,87 @@ mod grade_tests {
             &[data[0].clone(), ValidatorResult::default()],
             &[by_para[0].clone(), SessionCollation::default()],
             &shares,
+            Avg::Weighted,
             2,
         );
         assert!((g.score.unwrap().weight - 1.0 / 3.0).abs() < 1e-9);
 
         // any number of expected blocks is graded
-        let g = calculate_collation(&data[1..2], &by_para[1..2], &shares, 1);
+        let g = calculate_collation(&data[1..2], &by_para[1..2], &shares, Avg::Weighted, 1);
         assert!((g.score.unwrap().mcr - 0.5).abs() < 1e-9);
         assert_eq!((g.produced_blocks, g.missed_blocks), (6, 6));
 
         // did not collate
-        let g = calculate_collation(&data[2..], &by_para[2..], &shares, 1);
+        let g = calculate_collation(&data[2..], &by_para[2..], &shares, Avg::Weighted, 1);
         assert_eq!(g.score, None);
+    }
+
+    #[test]
+    fn avg_is_a_param_of_the_validators_endpoints() {
+        use actix_web::web::Query;
+        let avg = |query| Query::<Params>::from_query(query).unwrap().avg;
+        assert_eq!(avg("from=1&to=9&ranking=performance"), Avg::Plain);
+        assert_eq!(avg("from=1&to=9&ranking=performance&avg=plain"), Avg::Plain);
+        assert_eq!(
+            avg("from=1&to=9&ranking=performance&avg=weighted"),
+            Avg::Weighted
+        );
+        assert!(Query::<Params>::from_query("avg=other").is_err());
+    }
+
+    #[test]
+    fn grade_over_an_era_weighs_the_newest_sessions_more() {
+        // missed votes ratio of the six sessions of an era, oldest first, as a para validator
+        // with all bitfields available and without collation
+        let era_grade = |mvr: [f64; 6], weighted: bool| {
+            let mvr = weighted_average(mvr.iter().enumerate().map(|(i, ratio)| {
+                (
+                    if weighted {
+                        Avg::Weighted.weight_at(i, 6)
+                    } else {
+                        1.0
+                    },
+                    *ratio,
+                )
+            }))
+            .unwrap();
+            (mvr, grade(mvr, 0.0, None).to_string())
+        };
+        let bad_late = [0.0, 0.0, 0.0, 0.4, 0.4, 0.4];
+        let bad_early = [0.4, 0.4, 0.4, 0.0, 0.0, 0.0];
+        let bad_last = [0.0, 0.0, 0.0, 0.0, 0.0, 0.4];
+
+        // the weights are 0.10, 0.16, 0.25, 0.40, 0.63 and 1, the newest is 39.5% of the total
+        let weights: Vec<f64> = (0..6).map(|i| Avg::Weighted.weight_at(i, 6)).collect();
+        assert!((weights[5] / weights.iter().sum::<f64>() - 0.395).abs() < 1e-3);
+
+        // equally weighted, the same missed votes are graded the same wherever they were
+        for (mvr, expected) in [(&bad_late, "B"), (&bad_early, "B"), (&bad_last, "B+")] {
+            let (_, g) = era_grade(*mvr, false);
+            assert_eq!(g, expected);
+        }
+        let (mvr, g) = era_grade(bad_late, false);
+        assert!((mvr - 0.2).abs() < 1e-9);
+        assert_eq!(g, "B");
+
+        // the same with the sessions averaged plainly
+        assert!((0..6).all(|i| Avg::Plain.weight_at(i, 6) == 1.0));
+        assert_eq!(Avg::Plain.to_string(), "plain");
+        assert_eq!(
+            serde_json::from_str::<Avg>(r#""plain""#).unwrap(),
+            Avg::Plain
+        );
+        assert_eq!(Avg::default(), Avg::Plain);
+
+        // weighted, misses of the newest sessions cost more than the ones of the oldest
+        let (mvr, g) = era_grade(bad_late, true);
+        assert!((mvr - 0.32).abs() < 1e-3);
+        assert_eq!(g, "C+");
+        let (mvr, g) = era_grade(bad_early, true);
+        assert!((mvr - 0.08).abs() < 1e-3);
+        assert_eq!(g, "B+");
+        let (mvr, g) = era_grade(bad_last, true);
+        assert!((mvr - 0.158).abs() < 1e-3);
+        assert_eq!(g, "B");
     }
 }

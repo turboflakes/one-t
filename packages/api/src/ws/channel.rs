@@ -1137,10 +1137,7 @@ impl Channel {
         }
         let resp = WsResponseMessage {
             r#type: String::from("validators"),
-            result: ValidatorsResult {
-                session: index,
-                data,
-            },
+            result: ValidatorsResult::with_session(index, data),
         };
         let serialized = serde_json::to_string(&resp).unwrap();
         // Note: only this client is waiting for this block

@@ -1002,7 +1002,31 @@ impl From<CacheMap> for ValidatorResult {
 pub struct ValidatorsResult {
     #[serde(skip_serializing_if = "EpochIndex::is_empty")]
     pub session: EpochIndex,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avg: Option<String>,
     pub data: Vec<ValidatorResult>,
+}
+
+impl ValidatorsResult {
+    pub fn with_data(data: Vec<ValidatorResult>) -> Self {
+        Self {
+            data,
+            ..Default::default()
+        }
+    }
+
+    pub fn with_session(session: EpochIndex, data: Vec<ValidatorResult>) -> Self {
+        Self {
+            session,
+            data,
+            ..Default::default()
+        }
+    }
+
+    pub fn with_avg(mut self, avg: impl ToString) -> Self {
+        self.avg = Some(avg.to_string());
+        self
+    }
 }
 
 #[derive(Debug, Serialize, Default)]
@@ -1067,10 +1091,10 @@ pub struct CollatorGradeResult {
     pub chain_key: String,
     pub para_id: ParaId,
     pub grade: String,
-    // sessions in which the collator owned slots over the requested sessions
     pub slots_inclusion: f64,
     pub produced_blocks_total: u32,
     pub missed_blocks_total: u32,
+    pub avg: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub from_session: Option<EpochIndex>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1240,6 +1264,8 @@ pub struct ValidatorProfilePredsResult {
 pub struct ValidatorGradeResult {
     pub address: String,
     pub grade: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avg: Option<String>,
     pub authority_inclusion: f64,
     pub para_authority_inclusion: f64,
     pub explicit_votes_total: u32,
@@ -1325,6 +1351,7 @@ pub struct CohortsResult {
 #[derive(Debug, Serialize, Default)]
 pub struct CohortValidatorsGradesResult {
     pub cohort: String,
+    pub avg: String,
     pub data: Vec<ValidatorGradeResult>,
 }
 
@@ -1337,6 +1364,7 @@ pub struct ErasResult {
 #[derive(Debug, Serialize, Default)]
 pub struct EraValidatorsGradesResult {
     pub era: u32,
+    pub avg: String,
     pub sessions: Vec<u32>,
     pub data: Vec<ValidatorGradeResult>,
 }
