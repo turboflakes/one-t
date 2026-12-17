@@ -27,9 +27,9 @@ use crate::{
     helpers::respond_json,
     responses::{
         AuthorityKey, AuthorityKeyCache, CacheMap, CohortValidatorsChangedResult,
-        CohortValidatorsGradesResult, CohortsResult, EraValidatorsGradesResult, ErasResult,
-        RankingStats, ValidatorGradeResult, ValidatorProfilePredsResult, ValidatorProfileResult,
-        ValidatorResult, ValidatorsResult,
+        CohortValidatorsGradesResult, CohortsResult, CollationByParaResult,
+        EraValidatorsGradesResult, ErasResult, RankingStats, ValidatorGradeResult,
+        ValidatorProfilePredsResult, ValidatorProfileResult, ValidatorResult, ValidatorsResult,
     },
 };
 use actix_web::{
@@ -200,6 +200,10 @@ pub struct Params {
     // Note: available in /validators/{stash}/grades, /eras/{era}/grades and /cohorts/{cohort}/grades
     #[serde(default)]
     avg: Avg,
+    // collation indicates whether the collation grade by chain should be retrieved or not in the grades, default false
+    // Note: only the chains where the validator collated are retrieved
+    #[serde(default)]
+    collation: bool,
     // address must be in combination with number_last_sessions
     #[serde(default)]
     address: String,
@@ -1591,6 +1595,51 @@ struct CollationGrade {
     score: Option<CollationScore>,
 }
 
+/// Collation grade of each chain the validator collated on, `collation_data` has one entry by session, oldest first.
+/// Note: only the parachains with a configured id are retrieved
+fn collation_by_chain(
+    collation_data: &[SessionCollation],
+    avg: Avg,
+    number_last_sessions: u32,
+) -> Vec<CollationByParaResult> {
+    let config = CONFIG.clone();
+    [ChainKey::AH, ChainKey::PEOPLE, ChainKey::BULLETIN]
+        .iter()
+        .filter_map(|chain_key| {
+            let para_id = chain_key.para_id(&config)?;
+            let summaries: Vec<(usize, &CollatorSummary)> = collation_data
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| s.get(&para_id).map(|c| (i, c)))
+                .filter(|(_, c)| !c.is_empty())
+                .collect();
+            if summaries.is_empty() {
+                return None;
+            }
+            let mut total = CollatorSummary::default();
+            for (_, c) in summaries.iter() {
+                total.add(c);
+            }
+            let mcr = weighted_mcr(
+                summaries
+                    .iter()
+                    .map(|(i, c)| (avg.weight_at(*i, collation_data.len()), c.eb, c.pb)),
+            );
+            Some(CollationByParaResult {
+                para_id,
+                grade: mcr.map(collation_grade).unwrap_or(Grade::NA).to_string(),
+                slots_inclusion: if number_last_sessions > 0 {
+                    summaries.len() as f64 / number_last_sessions as f64
+                } else {
+                    0.0
+                },
+                produced_blocks_total: total.pb,
+                missed_blocks_total: total.eb.saturating_sub(total.pb),
+            })
+        })
+        .collect()
+}
+
 /// Shares of the points by chain, as configured
 pub(crate) fn points_shares() -> PointsShares {
     PointsShares {
@@ -1769,6 +1818,12 @@ async fn calculate_validator_grade_by_stash(
         params.number_last_sessions,
     );
 
+    let by_chain = if params.collation {
+        collation_by_chain(&collation_data, params.avg, params.number_last_sessions)
+    } else {
+        Vec::new()
+    };
+
     if para_epochs == 0 {
         // Note: a validator that is not a para authority can still be a collator,
         // in that case the grade only reflects the collation
@@ -1786,6 +1841,7 @@ async fn calculate_validator_grade_by_stash(
                 collation_slots_inclusion: collation.slots_inclusion,
                 collation_produced_blocks_total: collation.produced_blocks,
                 collation_missed_blocks_total: collation.missed_blocks,
+                collation: by_chain,
                 sessions_data: validator_data,
                 ..Default::default()
             });
@@ -1798,6 +1854,7 @@ async fn calculate_validator_grade_by_stash(
             collation_slots_inclusion: collation.slots_inclusion,
             collation_produced_blocks_total: collation.produced_blocks,
             collation_missed_blocks_total: collation.missed_blocks,
+            collation: by_chain,
             from_session: Some(requested_session_index - params.number_last_sessions),
             to_session: Some(requested_session_index - 1),
             ..Default::default()
@@ -1884,6 +1941,7 @@ async fn calculate_validator_grade_by_stash(
             collation_slots_inclusion: collation.slots_inclusion,
             collation_produced_blocks_total: collation.produced_blocks,
             collation_missed_blocks_total: collation.missed_blocks,
+            collation: by_chain,
             sessions_data: validator_data,
             ..Default::default()
         });
@@ -1926,6 +1984,7 @@ async fn calculate_validator_grade_by_stash(
         collation_slots_inclusion: collation.slots_inclusion,
         collation_produced_blocks_total: collation.produced_blocks,
         collation_missed_blocks_total: collation.missed_blocks,
+        collation: by_chain,
         from_session: Some(requested_session_index - params.number_last_sessions),
         to_session: Some(requested_session_index - 1),
         ..Default::default()
@@ -2491,6 +2550,42 @@ mod grade_tests {
         // did not collate
         let g = calculate_collation(&data[2..], &by_para[2..], &shares, Avg::Weighted, 1);
         assert_eq!(g.score, None);
+    }
+
+    #[test]
+    fn collation_by_chain_grades_each_chain_the_validator_collated() {
+        let ah = ChainKey::AH.para_id(&CONFIG).unwrap();
+        let summary = |eb, pb| CollatorSummary {
+            os: 1,
+            eb,
+            pb,
+            ..Default::default()
+        };
+        // asset hub in both sessions, missing half of the blocks in the oldest one, people never
+        let data: Vec<SessionCollation> = vec![
+            BTreeMap::from([(ah, summary(12, 6))]),
+            BTreeMap::from([(ah, summary(12, 12))]),
+        ];
+        let plain = collation_by_chain(&data, Avg::Plain, 4);
+        assert_eq!(plain.len(), 1);
+        assert_eq!(plain[0].para_id, ah);
+        assert_eq!(plain[0].grade, "C+");
+        assert_eq!(plain[0].slots_inclusion, 0.5);
+        assert_eq!(plain[0].produced_blocks_total, 18);
+        assert_eq!(plain[0].missed_blocks_total, 6);
+        // the missed blocks of the oldest session cost less if the newest weigh more
+        let weighted = collation_by_chain(&data, Avg::Weighted, 4);
+        assert_eq!(weighted[0].grade, "B");
+        // no collation at all
+        assert!(collation_by_chain(&[SessionCollation::default()], Avg::Plain, 1).is_empty());
+    }
+
+    #[test]
+    fn collation_is_a_param_of_the_grades() {
+        use actix_web::web::Query;
+        let collation = |query| Query::<Params>::from_query(query).unwrap().collation;
+        assert!(!collation("number_last_sessions=6"));
+        assert!(collation("number_last_sessions=6&collation=true"));
     }
 
     #[test]

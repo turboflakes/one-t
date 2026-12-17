@@ -1260,6 +1260,16 @@ pub struct ValidatorProfilePredsResult {
     pub preds: Vec<ProfilePrediction>,
 }
 
+/// Collation grade of a validator on a parachain over its last sessions
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct CollationByParaResult {
+    pub para_id: ParaId,
+    pub grade: String,
+    pub slots_inclusion: f64,
+    pub produced_blocks_total: u32,
+    pub missed_blocks_total: u32,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct ValidatorGradeResult {
     pub address: String,
@@ -1276,6 +1286,8 @@ pub struct ValidatorGradeResult {
     pub collation_slots_inclusion: f64,
     pub collation_produced_blocks_total: u32,
     pub collation_missed_blocks_total: u32,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub collation: Vec<CollationByParaResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub from_session: Option<EpochIndex>,
     #[serde(skip_serializing_if = "Option::is_none")]
